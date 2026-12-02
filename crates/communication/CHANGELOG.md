@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/devrandom-labs/bombay-communication/compare/bombay-communication-v0.1.7...bombay-communication-v0.1.8) - 2026-12-02
+
+### Added
+
+- add MailboxRef::send_retained and linearizable drain cut
+
+### Fixed
+
+- keep 32-bit atomic targets, isolate teardown waker panics, cover hint reclamation window
+- close round-2 concurrency findings in retained send and drain cut
+
 ## [0.1.7](https://github.com/devrandom-labs/bombay-communication/compare/bombay-communication-v0.1.6...bombay-communication-v0.1.7) - 2026-11-15
 
 ### Fixed
