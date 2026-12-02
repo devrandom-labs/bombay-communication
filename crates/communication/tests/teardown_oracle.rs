@@ -594,10 +594,77 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
     use std::collections::BTreeMap;
     use std::ptr;
 
-    let mut total_ctl_accepted = 0usize;
-    let mut total_ctl_rejected = 0usize;
-    let mut total_usr_accepted = 0usize;
-    let mut total_usr_rejected = 0usize;
+    // Deterministic phase: prove both accepted (spanning >1 64-slot control block)
+    // and rejected outcomes with exact pointer identity and drop conservation
+    // without relying on OS thread scheduling.
+    {
+        let drops = Arc::new(Drops::default());
+        let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(4));
+        let mut expected_ctl = Vec::with_capacity(96);
+        for seq in 0..96u64 {
+            let b = Box::new(Probe::new(50_000 + seq, &drops));
+            expected_ctl.push((50_000 + seq, ptr::from_ref(b.as_ref()) as usize));
+            ctl.send(b).expect("control open before drain");
+        }
+        let mut expected_usr = Vec::with_capacity(4);
+        for seq in 0..4u64 {
+            let b = Box::new(Probe::new(60_000 + seq, &drops));
+            let addr = ptr::from_ref(b.as_ref()) as usize;
+            let mut slot = Some(b);
+            assert_eq!(
+                mailbox.send_retained(&mut slot).await,
+                RetainedSend::Admitted
+            );
+            assert!(slot.is_none());
+            expected_usr.push((60_000 + seq, addr));
+        }
+
+        let drained = rx.drain();
+
+        let post_ctl = Box::new(Probe::new(70_001, &drops));
+        let post_ctl_addr = ptr::from_ref(post_ctl.as_ref()) as usize;
+        let Err(ControlClosed(ret_ctl)) = ctl.send(post_ctl) else {
+            panic!("post-drain control send must return ControlClosed");
+        };
+        assert_eq!(
+            (ret_ctl.id, ptr::from_ref(ret_ctl.as_ref()) as usize),
+            (70_001, post_ctl_addr)
+        );
+
+        let post_usr = Box::new(Probe::new(70_002, &drops));
+        let post_usr_addr = ptr::from_ref(post_usr.as_ref()) as usize;
+        let mut post_usr_slot = Some(post_usr);
+        assert_eq!(
+            mailbox.send_retained(&mut post_usr_slot).await,
+            RetainedSend::Closed
+        );
+        let ret_usr = post_usr_slot.expect("post-drain send_retained retains payload");
+        assert_eq!(
+            (ret_usr.id, ptr::from_ref(ret_usr.as_ref()) as usize),
+            (70_002, post_usr_addr)
+        );
+
+        assert_eq!(
+            drained
+                .control
+                .iter()
+                .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
+                .collect::<Vec<_>>(),
+            expected_ctl
+        );
+        assert_eq!(
+            drained
+                .user
+                .iter()
+                .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
+                .collect::<Vec<_>>(),
+            expected_usr
+        );
+        owner.close_admission();
+        drop((ret_ctl, ret_usr, drained, ctl, mailbox));
+        assert_eq!(drops.total.load(Ordering::SeqCst), 96 + 4 + 2);
+        assert_eq!(drops.live.load(Ordering::SeqCst), 0);
+    }
 
     for round in 0..120usize {
         let drops = Arc::new(Drops::default());
@@ -688,8 +755,11 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
         let mut all_ctl_accepted = Vec::new();
         for t in ctl_tasks {
             let (addrs, accepted, rejected) = timeout(GUARD, t).await.unwrap().unwrap();
-            total_ctl_accepted += accepted.len();
-            total_ctl_rejected += rejected.len();
+            assert_eq!(accepted.len() + rejected.len(), 96);
+            // Once a producer observes closure, every subsequent send on that producer must also reject.
+            if !rejected.is_empty() {
+                assert!(accepted.iter().all(|a| a < &rejected[0]));
+            }
             // Verify per-producer FIFO order inside `drained.control`.
             let drained_for_producer: Vec<u64> = drained
                 .control
@@ -717,8 +787,10 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
         let mut all_usr_accepted = Vec::new();
         for t in usr_tasks {
             let (addrs, accepted, rejected) = timeout(GUARD, t).await.unwrap().unwrap();
-            total_usr_accepted += accepted.len();
-            total_usr_rejected += rejected.len();
+            assert_eq!(accepted.len() + rejected.len(), 16);
+            if !rejected.is_empty() {
+                assert!(accepted.iter().all(|a| a < &rejected[0]));
+            }
             let drained_for_producer: Vec<u64> = drained
                 .user
                 .iter()
@@ -746,12 +818,4 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
         assert_eq!(drops.total.load(Ordering::SeqCst), 2 * 96 + 2 * 16);
         assert_eq!(drops.live.load(Ordering::SeqCst), 0);
     }
-
-    assert!(
-        total_ctl_accepted > 0,
-        "control race never accepted an item"
-    );
-    assert!(total_ctl_rejected > 0, "control race never cut an item");
-    assert!(total_usr_accepted > 0, "user race never accepted an item");
-    assert!(total_usr_rejected > 0, "user race never cut an item");
 }

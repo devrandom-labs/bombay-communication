@@ -12,22 +12,28 @@ protocol without moving the caller's payload into the pending future:
   acquires one temporary `UserSender` permit and holds it across capacity waits.
 - Cancelling a pending future or losing to admission closure or consumer
   teardown keeps the exact original allocation in the caller's slot and
-  releases any held permit on drop.
+  retires any held permit before invoking a consumer waker, so even a panicking
+  consumer waker cannot strand the sender count.
 - Accepted delivery takes the slot once at ring publication (`*item` becomes
   `None`) prior to waking the consumer, so a post-commit consumer waker panic
   cannot duplicate or recover an already published message.
 
-`Consumer::drain(self) -> Drained<C, U>` establishes an explicit linearizable
-teardown cut across both the 64-bit user and control ticket counters
-(`TAIL_CLOSED = 1u64 << 63`):
+`Consumer::drain(self) -> Drained<C, U>` (and `Consumer::drop`) establishes one
+shared linearizable teardown cut across both 64-bit ticket counters
+(`TAIL_CLOSED = 1u64 << 63`, `MAX_TICKETS = 1u64 << 62`, on `target_has_atomic = "64"`):
 
-- Ticket reservation is sealed atomically on both lanes; any already-reserved
-  unread slot up to the cut is resolved in place via compare-and-swap to either
-  published or cancelled before waiters are notified and before published items
-  are collected in lane FIFO order.
+- Under the cold `Core::teardown_cut` leaf gate, ticket reservation is sealed on
+  both lanes and every already-reserved unread slot up to each cutoff is
+  finalized in place via compare-and-swap to either published or cancelled
+  before `consumer_gone` becomes observable to any caller and before waiters are
+  notified or published items are collected in lane FIFO order. Steady-state
+  sends and receives never touch `teardown_cut`; only cold `Closed` return paths
+  that observe a sealed tail or cancelled slot before `consumer_gone` is set
+  wait for the cut to finish, guaranteeing that no publication on either lane
+  can ever succeed after any caller observes consumer closure.
 - A `UserSender`, `UserAnchor`, `MailboxRef`, or direct `ControlSender::send`
   that loses at the cut recovers and returns its exact original payload without
-  requiring extra polls by parked send callers.
+  requiring arbitrary future polls by parked send callers.
 - `ControlSender::send_map` still rejects before invoking `map` when already
   closed; if consumer teardown cuts the lane after `map` has already consumed
   its one-way `Input`, the mapped `C` is retained by `ControlLane` until lane

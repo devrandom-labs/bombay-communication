@@ -1432,4 +1432,132 @@ mod send_retained_custody {
         assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
         assert_eq!(receiver.recv().await, None);
     }
+
+    #[tokio::test]
+    async fn cancelling_pending_send_retained_under_panicking_consumer_waker_still_retires_permit()
+    {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        for message_id in [141, 142] {
+            mailbox
+                .try_send(Box::new(DropCountedDelivery {
+                    message_id,
+                    drops: drops.clone(),
+                }))
+                .unwrap();
+        }
+
+        let candidate = Box::new(DropCountedDelivery {
+            message_id: 143,
+            drops: drops.clone(),
+        });
+        let candidate_addr = ptr::from_ref(candidate.as_ref());
+        let mut slot = Some(candidate);
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        let mut pending = Box::pin(mailbox.send_retained(&mut slot));
+        assert_eq!(pending.as_mut().poll(&mut noop_cx), Poll::Pending);
+        owner.close_admission();
+
+        // Drain the two queued items so `pending` holds the sole remaining permit
+        // on an empty ring.
+        assert!(matches!(receiver.recv().await, Some(Received::User(_))));
+        assert!(matches!(receiver.recv().await, Some(Received::User(_))));
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let panicking_waker = Waker::from(Arc::new(PanickingConsumerWake(wake_calls.clone())));
+        let mut recv_cx = Context::from_waker(&panicking_waker);
+        {
+            let mut parked_recv = pin!(receiver.recv());
+            assert!(parked_recv.as_mut().poll(&mut recv_cx).is_pending());
+
+            // Dropping `pending` retires the last permit FIRST and then wakes the
+            // panicking consumer waker: unwinding must neither lose the retained
+            // Box nor strand the permit count above zero.
+            let unwind = catch_unwind(AssertUnwindSafe(|| drop(pending)));
+            assert!(unwind.is_err());
+            assert_eq!(wake_calls.load(Ordering::Relaxed), 1);
+
+            let Poll::Ready(Some(Received::UserLaneClosed)) =
+                parked_recv.as_mut().poll(&mut noop_cx)
+            else {
+                panic!("permit must be retired before consumer waker unwind");
+            };
+        }
+
+        let retained = slot.expect("cancelled send_retained retains original Box");
+        assert_eq!(retained.message_id, 143);
+        assert_eq!(ptr::from_ref(retained.as_ref()), candidate_addr);
+        drop(retained);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        drop(control);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[test]
+    fn teardown_capacity_waker_panic_still_wakes_parked_send_retained() {
+        struct PanickingCapacityWake(Arc<AtomicUsize>);
+        impl Wake for PanickingCapacityWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                panic!("capacity waker panicked during teardown");
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (control, owner, mailbox, receiver) =
+            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        for message_id in [151, 152] {
+            mailbox
+                .try_send(Box::new(DropCountedDelivery {
+                    message_id,
+                    drops: drops.clone(),
+                }))
+                .unwrap();
+        }
+
+        let cap_panic_calls = Arc::new(AtomicUsize::new(0));
+        let cap_waker = Waker::from(Arc::new(PanickingCapacityWake(cap_panic_calls.clone())));
+        let mut cap_cx = Context::from_waker(&cap_waker);
+        let mut parked_cap = Box::pin(mailbox.wait_for_capacity());
+        assert!(parked_cap.as_mut().poll(&mut cap_cx).is_pending());
+
+        let send_wakes = Arc::new(CapacityWakes::default());
+        let send_waker = Waker::from(send_wakes.clone());
+        let mut send_cx = Context::from_waker(&send_waker);
+        let candidate = Box::new(DropCountedDelivery {
+            message_id: 153,
+            drops: drops.clone(),
+        });
+        let candidate_addr = ptr::from_ref(candidate.as_ref());
+        let mut slot = Some(candidate);
+        {
+            let mut parked_send = pin!(mailbox.send_retained(&mut slot));
+            assert_eq!(parked_send.as_mut().poll(&mut send_cx), Poll::Pending);
+
+            let unwind = catch_unwind(AssertUnwindSafe(|| receiver.drain()));
+            assert!(unwind.is_err());
+            assert_eq!(cap_panic_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                send_wakes.0.load(Ordering::Relaxed),
+                1,
+                "parked send_retained must still be woken when a capacity waker panics"
+            );
+            assert_eq!(
+                parked_send.as_mut().poll(&mut send_cx),
+                Poll::Ready(RetainedSend::Closed)
+            );
+        }
+
+        drop(parked_cap);
+        let retained = slot.expect("closed send_retained retains original Box");
+        assert_eq!(retained.message_id, 153);
+        assert_eq!(ptr::from_ref(retained.as_ref()), candidate_addr);
+        drop(retained);
+        owner.close_admission();
+        drop((control, mailbox));
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
 }

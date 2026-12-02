@@ -256,10 +256,17 @@ pub enum RetainedSend {
     Empty,
 }
 
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!("bombay-communication requires targets with 64-bit atomics");
+
 /// Top bit of a lane's 64-bit `tail` ticket counter, set atomically at consumer
-/// teardown to seal ticket reservation at the exact teardown cut on both 32-bit
-/// and 64-bit targets (`2^63` ticket headroom before reaching the seal bit).
+/// teardown to seal ticket reservation at the exact teardown cut on targets with
+/// 64-bit atomics.
 const TAIL_CLOSED: u64 = 1u64 << 63;
+
+/// Exclusive upper bound on live ticket allocation (`2^62`), leaving `2^62`
+/// headroom below [`TAIL_CLOSED`] so ticket increments can never reach the seal bit.
+const MAX_TICKETS: u64 = 1u64 << 62;
 
 /// Control-slot states for linearizable publication versus teardown cut.
 const CSLOT_EMPTY: u8 = 0;
@@ -281,8 +288,13 @@ mod test_hooks {
     type TicketHook = Box<dyn FnOnce(u64)>;
 
     thread_local! {
+        static USER_TAIL_LOAD_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
         static USER_CLAIM_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
         static CONTROL_CLAIM_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn install_user_tail_load_hook(hook: impl FnOnce(u64) + 'static) {
+        USER_TAIL_LOAD_HOOK.with(|slot| slot.set(Some(Box::new(hook))));
     }
 
     pub(super) fn install_user_claim_hook(hook: impl FnOnce(u64) + 'static) {
@@ -291,6 +303,13 @@ mod test_hooks {
 
     pub(super) fn install_control_claim_hook(hook: impl FnOnce(u64) + 'static) {
         CONTROL_CLAIM_HOOK.with(|slot| slot.set(Some(Box::new(hook))));
+    }
+
+    #[inline]
+    pub(super) fn on_user_tail_loaded(pos: u64) {
+        if let Some(hook) = USER_TAIL_LOAD_HOOK.with(Cell::take) {
+            hook(pos);
+        }
     }
 
     #[inline]
@@ -308,12 +327,21 @@ mod test_hooks {
     }
 }
 
-/// State shared by both lanes and the consumer: the single wakeup point and
-/// the consumer-liveness flag.
+/// State shared by both lanes and the consumer: the single wakeup point,
+/// the consumer-liveness flag, and the cold teardown-cut gate.
 struct Core {
     /// Consumer wakeup. Single waiter (the consumer), `notify_one` suffices.
     notify: Notify,
+    /// Published (`Release`) only AFTER both lanes' ticket counters are sealed
+    /// and every reserved slot in both lanes is finalized to published or
+    /// cancelled, establishing one shared teardown linearization point.
     consumer_gone: AtomicBool,
+    /// Leaf gate held ONLY by consumer teardown while sealing both lanes and
+    /// cancelling unpublished slots, and acquired ONLY on cold `Closed` return
+    /// paths that observed a sealed tail or cancelled slot before
+    /// `consumer_gone` became visible. Steady-state sends and receives never
+    /// touch this lock.
+    teardown_cut: Mutex<()>,
 }
 
 impl Core {
@@ -321,6 +349,17 @@ impl Core {
     #[inline]
     fn wake_consumer(&self) {
         self.notify.notify_one();
+    }
+
+    /// Cold-path barrier ensuring no operation returns `Closed` from consumer
+    /// teardown until both lanes' slot cuts have completed and `consumer_gone`
+    /// is published.
+    #[cold]
+    fn wait_teardown_cut(&self) {
+        if !self.consumer_gone.load(Ordering::Acquire) {
+            let _cut = self.teardown_cut.lock().expect("teardown cut poisoned");
+            debug_assert!(self.consumer_gone.load(Ordering::Relaxed));
+        }
     }
 }
 
@@ -392,8 +431,11 @@ impl<U> UserLane<U> {
         debug_assert!(item.is_some());
         let mask = self.mask();
         let mut pos = self.tail.load(Ordering::Acquire);
+        #[cfg(all(test, not(loom)))]
+        test_hooks::on_user_tail_loaded(pos);
         loop {
             if (pos & TAIL_CLOSED) != 0 {
+                self.core.wait_teardown_cut();
                 return PushOutcome::Closed;
             }
             // SAFETY: `(pos as usize) & mask` is always in bounds.
@@ -402,11 +444,7 @@ impl<U> UserLane<U> {
             let pos32 = pos as u32;
             let diff = seq.wrapping_sub(pos32) as i32;
             if diff == 0 {
-                debug_assert_eq!(
-                    (pos + 1) & TAIL_CLOSED,
-                    0,
-                    "user lane ticket counter exhausted"
-                );
+                assert!(pos < MAX_TICKETS, "user lane ticket counter exhausted");
                 match self.tail.compare_exchange_weak(
                     pos,
                     pos + 1,
@@ -438,6 +476,7 @@ impl<U> UserLane<U> {
                                 debug_assert_eq!(actual, pos32.wrapping_sub(1));
                                 let recovered = unsafe { slot.val.get().read().assume_init() };
                                 *item = Some(recovered);
+                                self.core.wait_teardown_cut();
                                 return PushOutcome::Closed;
                             }
                         }
@@ -445,10 +484,17 @@ impl<U> UserLane<U> {
                     Err(actual) => pos = actual,
                 }
             } else if diff < 0 {
-                if self.core.consumer_gone.load(Ordering::Acquire)
-                    || (self.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0
-                {
+                if self.core.consumer_gone.load(Ordering::Acquire) {
                     return PushOutcome::Closed;
+                }
+                let current_tail = self.tail.load(Ordering::Acquire);
+                if (current_tail & TAIL_CLOSED) != 0 {
+                    self.core.wait_teardown_cut();
+                    return PushOutcome::Closed;
+                }
+                if current_tail != pos {
+                    pos = current_tail;
+                    continue;
                 }
                 return PushOutcome::Full;
             } else {
@@ -594,9 +640,9 @@ struct ControlLane<C> {
     /// retired (fully consumed) but not yet freed — freeing waits for an
     /// `in_flight == 0` crossing. Consumer-only writer, read at lane drop.
     free_anchor: AtomicPtr<CBlock<C>>,
-    /// Slow (block-crossing) pushes between their in-flight registration
-    /// and slot publish. The consumer frees retired blocks only while this
-    /// is zero, which proves no push can be walking the freed prefix.
+    /// Active control pushes between their `in_flight` registration and slot
+    /// commit. The consumer frees retired blocks only while this is zero,
+    /// which proves no push can be dereferencing or walking the freed prefix.
     in_flight: AtomicUsize,
     /// Tickets consumed, published by the consumer ONLY at teardown so the
     /// lane's `Drop` reclaims exactly the published-but-unconsumed items.
@@ -618,6 +664,38 @@ struct ControlLane<C> {
 // `C` crosses threads only through that protocol, so `C: Send` suffices.
 unsafe impl<C: Send> Send for ControlLane<C> {}
 unsafe impl<C: Send> Sync for ControlLane<C> {}
+
+struct InFlightGuard<'a, C> {
+    #[cfg(not(loom))]
+    lane: &'a ControlLane<C>,
+    #[cfg(loom)]
+    _lane: std::marker::PhantomData<&'a ControlLane<C>>,
+}
+
+impl<'a, C> InFlightGuard<'a, C> {
+    #[inline]
+    fn enter(lane: &'a ControlLane<C>) -> Self {
+        #[cfg(not(loom))]
+        {
+            lane.in_flight.fetch_add(1, Ordering::SeqCst);
+            Self { lane }
+        }
+        #[cfg(loom)]
+        {
+            Self {
+                _lane: std::marker::PhantomData,
+            }
+        }
+    }
+}
+
+impl<C> Drop for InFlightGuard<'_, C> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(not(loom))]
+        self.lane.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl<C> ControlLane<C> {
     #[inline]
@@ -652,46 +730,46 @@ impl<C> ControlLane<C> {
         reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
     )]
     fn try_push(&self, item: C) -> Result<(), C> {
-        // Load the hint BEFORE claiming the ticket. `tail_block` always
-        // points at a block containing an already-claimed ticket `t`, and
-        // any ticket claimed after this load satisfies `pos >= tail > t`,
-        // so `hint.idx <= t / CBLOCK <= pos / CBLOCK == want`: the hint's
-        // block is never BEYOND the ticket's block.
-        let hint = self.tail_block.load(Ordering::SeqCst);
-        let pos = self.tail.fetch_add(1, Ordering::AcqRel);
-        if (pos & TAIL_CLOSED) != 0 {
-            // Post-cut `fetch_add`s return immediately without linking blocks
-            // or mutating any slot away from `CSLOT_EMPTY`; only threads that
-            // already passed `consumer_gone` before teardown reach here.
-            return Err(item);
+        let mut pos = self.tail.load(Ordering::Acquire);
+        loop {
+            if (pos & TAIL_CLOSED) != 0 {
+                self.core.wait_teardown_cut();
+                return Err(item);
+            }
+            assert!(pos < MAX_TICKETS, "control lane ticket counter exhausted");
+            match self
+                .tail
+                .compare_exchange(pos, pos + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => pos = actual,
+            }
         }
 
         #[cfg(all(test, not(loom)))]
         test_hooks::on_control_ticket_claimed(pos);
 
+        // Register `in_flight` BEFORE loading or dereferencing any block pointer
+        // so `reclaim` (Dekker over `SeqCst`) cannot free `tail_block` or
+        // `first_block` while this push inspects, walks, or commits into the chain.
+        let in_flight = InFlightGuard::enter(self);
         let want = pos / CBLOCK_U64;
-        // SAFETY: `hint` is a live block: it contains a claimed ticket and
-        // `hint.idx <= want` by the ordering above; `Consumer::drain` never
-        // calls `reclaim`, and during `recv` the consumer's cursor cannot
-        // pass our unpublished ticket in `want`.
-        if unsafe { &*hint }.idx == want {
-            let slot = unsafe { &(*hint).slots[(pos % CBLOCK_U64) as usize] };
-            return Self::commit_slot(slot, item);
-        }
-        // SLOW PATH (block crossing): register in-flight so `reclaim` holds
-        // off, THEN take a provably-live hint.
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
         let mut b = self.tail_block.load(Ordering::SeqCst);
-        // SAFETY: `b` is live: `tail_block` never points behind the
-        // consumer's reclaim frontier, and `in_flight >= 1` blocks new
-        // frees for the rest of this push.
+        // SAFETY: `b` is live: `tail_block` never points behind the consumer's
+        // reclaim frontier, and `in_flight >= 1` blocks new frees for the rest
+        // of this push.
         if unsafe { &*b }.idx > want {
+            // Another producer advanced `tail_block` past our ticket's block;
+            // walk from `first_block` instead. Because our ticket in `want` is
+            // still unpublished, the consumer's cursor cannot have crossed
+            // `want`, so `first_block.idx <= want` and `first_block` is live.
             b = self.first_block.load(Ordering::SeqCst);
         }
-        // Advance the block chain to the block containing `pos`, linking
-        // fresh blocks as needed. Racing linkers (including `Consumer::drain`
-        // establishing a teardown cut across a block boundary): exactly one
-        // CAS wins per `next` pointer; losers free their spare block.
+        // Advance the block chain to the block containing `pos` (zero iterations
+        // in the steady-state fast path where `b.idx == want`), linking fresh
+        // blocks as needed. Racing linkers (including `Consumer::drain`
+        // establishing a teardown cut across a block boundary): exactly one CAS
+        // wins per `next` pointer; losers free their spare block.
         while unsafe { &*b }.idx < want {
             let next = unsafe { &*b }.next.load(Ordering::Acquire);
             if next.is_null() {
@@ -720,10 +798,13 @@ impl<C> ControlLane<C> {
             b = next;
         }
         // SAFETY: `b` is the block containing `pos` (`b.idx == want`), live
-        // under the `in_flight` guard and `Arc<ControlLane>`.
+        // under `in_flight` and `Arc<ControlLane>`.
         let slot = unsafe { &(*b).slots[(pos % CBLOCK_U64) as usize] };
         let result = Self::commit_slot(slot, item);
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        drop(in_flight);
+        if result.is_err() {
+            self.core.wait_teardown_cut();
+        }
         result
     }
 
@@ -741,14 +822,13 @@ impl<C> ControlLane<C> {
     ///    crossing (no leak: `free_anchor` only advances on real frees).
     ///
     /// Ordering (Dekker over SeqCst): the frontier store (p1) precedes the
-    /// `in_flight` read (p2) in program order. A slow push's increment
-    /// (p3) precedes its frontier/hint loads (p4). If p2 observes zero,
-    /// any push still walking has p3 AFTER p2 in the `SeqCst` order, hence
-    /// p4 > p3 > p2 > p1: it reads a frontier >= the one published here,
-    /// and `tail_block` >= `first_block` always, so no push ever walks a
-    /// block this call frees. FAST pushes (`hint.idx == want`) write into
-    /// a block containing their own unpublished ticket, which `cursor`
-    /// can never have crossed — they need no guard.
+    /// `in_flight` read (p2) in program order. Every push's `in_flight`
+    /// increment (p3) precedes its hint/frontier loads (p4), and its
+    /// `in_flight` decrement follows all block dereferences. If p2 observes
+    /// zero, any push that loads a block afterwards has p3 AFTER p2 in the
+    /// `SeqCst` order, hence p4 > p3 > p2 > p1: it reads a frontier >= the
+    /// one published here, and `tail_block` >= `first_block` always, so no
+    /// push ever dereferences or walks a block this call frees.
     fn reclaim(&self, cursor: *const CBlock<C>) {
         // Under loom the block chain is never reclaimed: loom's visibility
         // model (deliberately) allows a load to observe a cell's INITIAL
@@ -816,9 +896,6 @@ impl<C> Drop for ControlLane<C> {
         // Quiescent: all senders and the consumer are gone. Reclaim every
         // published-but-unconsumed slot, then free the remaining chain
         // (blocks the consumer already freed are behind `free_anchor`).
-        // Any post-cut `fetch_add` increments in `tail & !TAIL_CLOSED` never
-        // set `CSLOT_PUBLISHED` or linked extra blocks, so walking linked
-        // blocks and checking `CSLOT_PUBLISHED` is exact.
         let consumed = self.consumed.load(Ordering::Relaxed); // quiescent: &mut self
         let tail = self.tail.load(Ordering::Relaxed) & !TAIL_CLOSED; // quiescent: &mut self
         let mut b = self.free_anchor.load(Ordering::Relaxed); // quiescent: &mut self
@@ -855,11 +932,12 @@ impl<C> Clone for ControlSender<C> {
 
 impl<C> Drop for ControlSender<C> {
     fn drop(&mut self) {
-        // Wake BEFORE decrementing: under loom this mutex-synchronizes the
-        // departing sender's publishes with a consumer that later observes
-        // the lane closed (see `sync_notify`); in production it is a cheap
-        // gated check and a harmless spurious wake.
-        self.lane.core.wake_consumer();
+        // Under loom, mutex-synchronize departing publishes with the consumer's
+        // closed double-sweep (`sync_point` never invokes a waker, so it cannot
+        // panic). Retire the sender count BEFORE invoking any consumer waker so
+        // a panicking waker cannot strand the count nonzero.
+        #[cfg(loom)]
+        self.lane.core.notify.sync_point();
         if self.lane.senders.fetch_sub(1, Ordering::Release) == 1 {
             // Last sender: wake a parked consumer so `recv` can observe the
             // closure and return `None` once both lanes are drained.
@@ -910,9 +988,11 @@ impl<C> ControlSender<C> {
     where
         Map: FnOnce(Input) -> C,
     {
-        if self.lane.core.consumer_gone.load(Ordering::Acquire)
-            || (self.lane.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0
-        {
+        if self.lane.core.consumer_gone.load(Ordering::Acquire) {
+            return Err(ControlClosed(input));
+        }
+        if (self.lane.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0 {
+            self.lane.core.wait_teardown_cut();
             return Err(ControlClosed(input));
         }
         let mapped = map(input);
@@ -949,8 +1029,10 @@ impl<U> Clone for UserSender<U> {
 
 impl<U> Drop for UserSender<U> {
     fn drop(&mut self) {
-        // Wake BEFORE decrementing — see `ControlSender::drop`.
-        self.lane.core.wake_consumer();
+        // Retire the sender permit BEFORE invoking any consumer waker so a
+        // panicking waker cannot strand the count nonzero — see `ControlSender::drop`.
+        #[cfg(loom)]
+        self.lane.core.notify.sync_point();
         if self.lane.senders.fetch_sub(1, Ordering::Release) == 1 {
             self.lane.core.wake_consumer();
         }
@@ -1223,7 +1305,7 @@ impl<U> MailboxRef<U> {
     )]
     fn observe_capacity(&self, lane: &UserLane<U>) -> Poll<Capacity> {
         loop {
-            let ticket_difference = {
+            let (position, ticket_difference) = {
                 #[cfg(not(loom))]
                 let Some(admission) = self.admission.upgrade() else {
                     return Poll::Ready(Capacity::Closed);
@@ -1238,21 +1320,29 @@ impl<U> MailboxRef<U> {
                 }
                 let position = lane.tail.load(Ordering::Acquire);
                 if (position & TAIL_CLOSED) != 0 {
+                    drop(admission);
+                    lane.core.wait_teardown_cut();
                     return Poll::Ready(Capacity::Closed);
                 }
                 let sequence = lane.ring[(position as usize) & lane.mask()]
                     .seq
                     .load(Ordering::Acquire);
-                sequence.wrapping_sub(position as u32) as i32
+                (position, sequence.wrapping_sub(position as u32) as i32)
             };
             match ticket_difference.cmp(&0) {
                 TicketOrder::Equal => return Poll::Ready(Capacity::Available),
                 TicketOrder::Greater => continue,
                 TicketOrder::Less => {
-                    if lane.core.consumer_gone.load(Ordering::Acquire)
-                        || (lane.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0
-                    {
+                    if lane.core.consumer_gone.load(Ordering::Acquire) {
                         return Poll::Ready(Capacity::Closed);
+                    }
+                    let current_tail = lane.tail.load(Ordering::Acquire);
+                    if (current_tail & TAIL_CLOSED) != 0 {
+                        lane.core.wait_teardown_cut();
+                        return Poll::Ready(Capacity::Closed);
+                    }
+                    if current_tail != position {
+                        continue;
                     }
                     return Poll::Pending;
                 }
@@ -1902,30 +1992,45 @@ impl<C, U> Consumer<C, U> {
     /// # Teardown cut
     ///
     /// Establishes an explicit linearizable teardown cut across both lanes:
-    /// ticket allocation is sealed and each already-reserved unread slot up to
-    /// the cut is atomically either observed as published (and returned here in
-    /// lane order) or cancelled before publication (so a losing [`UserSender`],
-    /// [`UserAnchor`], [`MailboxRef`], or [`ControlSender::send`] retains and
-    /// returns its exact original input without waiting for future polls; see
+    /// under `Core::teardown_cut`, ticket allocation on both lanes is sealed
+    /// and every already-reserved unread slot up to each cutoff is atomically
+    /// finalized to published or cancelled BEFORE `consumer_gone` becomes
+    /// observable to any caller. Every successful publication therefore happens
+    /// strictly before the cut (and is returned here in lane FIFO order), while
+    /// every losing [`UserSender`], [`UserAnchor`], [`MailboxRef`], or
+    /// [`ControlSender::send`] returns its exact original input strictly after
+    /// the cut without requiring arbitrary future polls (see
     /// [`ControlSender::send_map`] for the post-conversion mapping exception).
     #[must_use]
     pub fn drain(mut self) -> Drained<C, U> {
         let mut control = Vec::new();
         let mut user = Vec::new();
-        if !self.core.consumer_gone.swap(true, Ordering::AcqRel) {
-            let ctl_cut_tail = self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
-            let usr_cut_tail = self.usr.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
-            // Resolve every in-flight slot in-place FIRST, then notify waiters
-            // BEFORE moving published items out of the lanes so a panicking
-            // foreign waker keeps queued originals owned by their lanes until
-            // all lane handles drop.
-            self.cut_control_in_place(ctl_cut_tail);
-            self.cut_user_in_place(usr_cut_tail);
+        if let Some((ctl_cut_tail, usr_cut_tail)) = self.seal_and_cut_in_place() {
+            // Notify waiters BEFORE moving published items out of the lanes so
+            // a panicking foreign waker keeps queued originals owned by their
+            // lanes until all lane handles drop.
             self.notify_teardown();
             self.collect_cut_control(ctl_cut_tail, &mut control);
             self.collect_cut_user(usr_cut_tail, &mut user);
         }
         Drained { control, user }
+    }
+
+    fn seal_and_cut_in_place(&self) -> Option<(u64, u64)> {
+        let _cut = self
+            .core
+            .teardown_cut
+            .lock()
+            .expect("teardown cut poisoned");
+        if self.core.consumer_gone.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ctl_cut_tail = self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
+        let usr_cut_tail = self.usr.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
+        self.cut_control_in_place(ctl_cut_tail);
+        self.cut_user_in_place(usr_cut_tail);
+        self.core.consumer_gone.store(true, Ordering::Release);
+        Some((ctl_cut_tail, usr_cut_tail))
     }
 
     fn ensure_next_control_block(block: *mut CBlock<C>) -> *mut CBlock<C> {
@@ -2048,24 +2153,28 @@ impl<C, U> Consumer<C, U> {
         self.usr.head.store(cut_tail, Ordering::Relaxed);
     }
 
-    /// Idempotent teardown: flag the consumer gone, seal both lanes' ticket
-    /// counters, cancel any reserved-but-unpublished slots while leaving
-    /// published tail items for lane `Drop`, then wake parked senders/observers.
+    /// Idempotent teardown: seal both lanes' ticket counters, cancel any
+    /// reserved-but-unpublished slots while leaving published tail items for
+    /// lane `Drop`, publish `consumer_gone`, then wake parked senders/observers.
     fn teardown(&mut self) {
-        if self.core.consumer_gone.swap(true, Ordering::AcqRel) {
-            return;
+        if self.seal_and_cut_in_place().is_some() {
+            self.notify_teardown();
         }
-        let ctl_cut_tail = self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
-        let usr_cut_tail = self.usr.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
-        self.cut_control_in_place(ctl_cut_tail);
-        self.cut_user_in_place(usr_cut_tail);
-        self.notify_teardown();
     }
 
     fn notify_teardown(&self) {
-        self.usr.capacity_notify.notify_waiters();
+        struct NotifyOnDrop<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for NotifyOnDrop<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+
+        let _wake_consumer = NotifyOnDrop(Some(|| self.core.notify.notify_one()));
+        let _wake_capacity = NotifyOnDrop(Some(|| self.usr.capacity_notify.notify_waiters()));
         self.usr.send_notify.notify_waiters();
-        self.core.notify.notify_one();
     }
 }
 
@@ -2110,6 +2219,7 @@ pub fn channel<C, U>(cfg: Config) -> (ControlSender<C>, UserSender<U>, Consumer<
     let core = Arc::new(Core {
         notify: Notify::new(),
         consumer_gone: AtomicBool::new(false),
+        teardown_cut: Mutex::new(()),
     });
     let first_block = Box::into_raw(CBlock::new(0));
     let ctl = Arc::new(ControlLane {
@@ -2477,11 +2587,15 @@ mod mailbox_admission_tests {
     #[cfg(all(test, not(loom)))]
     mod drain_cut_seam_tests {
         use super::super::{
-            CBLOCK, CBLOCK_U64, Config, ControlClosed, RetainedSend, channel, mailbox_channel,
-            test_hooks,
+            CBLOCK, CBLOCK_U64, Capacity, Config, ControlClosed, MAX_TICKETS, Ordering,
+            RetainedSend, TAIL_CLOSED, TrySendError, channel, mailbox_channel, test_hooks,
         };
+        use std::future::Future;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::pin::pin;
         use std::ptr;
         use std::sync::mpsc;
+        use std::task::{Context, Poll, Waker};
         use std::thread;
 
         #[test]
@@ -2687,6 +2801,170 @@ mod mailbox_admission_tests {
                     res_a.expect_err("unpublished A with unlinked block must lose at teardown cut");
                 assert_eq!(*recovered_a, 30_001);
                 assert_eq!(ptr::from_ref(recovered_a.as_ref()) as usize, addr_a);
+                drop((control, user));
+            }
+        }
+
+        #[test]
+        fn control_reclaim_across_eight_blocks_preserves_paused_producer_target_and_order() {
+            let (control, user, mut receiver) = channel::<Box<usize>, ()>(Config::new(2));
+            let prefix_len = 8 * CBLOCK;
+            for i in 0..prefix_len {
+                control.send(Box::new(i)).unwrap();
+            }
+
+            // Producer A claims ticket `8 * CBLOCK` (first slot of block 8) while
+            // `tail_block` still points at block 7, then pauses before entering
+            // block lookup.
+            let (claimed_tx, claimed_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let ctl_a = control.clone();
+            let handle_a = thread::spawn(move || {
+                test_hooks::install_control_claim_hook(move |pos| {
+                    claimed_tx.send(pos).unwrap();
+                    resume_rx.recv().unwrap();
+                });
+                let item_a = Box::new(prefix_len);
+                let addr_a = ptr::from_ref(item_a.as_ref()) as usize;
+                ctl_a.send(item_a).unwrap();
+                addr_a
+            });
+            assert_eq!(claimed_rx.recv().unwrap(), 8 * CBLOCK_U64);
+
+            // Another producer links blocks 8 and 9, advancing `tail_block` to block 9.
+            for i in (prefix_len + 1)..=(9 * CBLOCK) {
+                control.send(Box::new(i)).unwrap();
+            }
+
+            // Pop all `8 * CBLOCK` items in blocks 0..8, then poll `recv_control`
+            // once more so `pop_control!` crosses into block 8 (`8 % 8 == 0`) and
+            // runs `reclaim`, freeing retired blocks 0..8 (including block 7!).
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            for expected in 0..prefix_len {
+                let got = runtime.block_on(receiver.recv_control()).unwrap();
+                assert_eq!(*got, expected);
+            }
+            {
+                let mut noop_cx = Context::from_waker(Waker::noop());
+                let mut fut = pin!(receiver.recv_control());
+                assert!(fut.as_mut().poll(&mut noop_cx).is_pending());
+            }
+            let free_anchor_idx = unsafe { &*receiver.ctl.free_anchor.load(Ordering::Acquire) }.idx;
+            assert_eq!(
+                free_anchor_idx, 8,
+                "blocks 0..8 (including block 7) must be reclaimed before Producer A resumes"
+            );
+
+            // Resume Producer A: `InFlightGuard` + `first_block` fallback safely
+            // locates block 8 without touching freed block 7.
+            resume_tx.send(()).unwrap();
+            let addr_a = handle_a.join().unwrap();
+
+            let first_after = runtime.block_on(receiver.recv_control()).unwrap();
+            assert_eq!(*first_after, prefix_len);
+            assert_eq!(ptr::from_ref(first_after.as_ref()) as usize, addr_a);
+            for expected in (prefix_len + 1)..=(9 * CBLOCK) {
+                let got = runtime.block_on(receiver.recv_control()).unwrap();
+                assert_eq!(*got, expected);
+            }
+            drop((control, user, receiver));
+        }
+
+        #[test]
+        fn user_stale_pos_after_half_u32_wraparound_reloads_instead_of_reporting_full() {
+            let (control, owner, mailbox, receiver) = mailbox_channel::<(), u32>(Config::new(2));
+            let lane = receiver.usr.clone();
+            let jump = 1u64 << 31;
+            test_hooks::install_user_tail_load_hook(move |initial_pos| {
+                assert_eq!(initial_pos, 0);
+                // Simulate `2^31` full cycles completing while the producer was
+                // paused after loading `pos = 0`: the ring is completely empty,
+                // yet `ring[0].seq.wrapping_sub(0) as i32 == i32::MIN < 0`.
+                lane.head.store(jump, Ordering::Release);
+                lane.tail.store(jump, Ordering::Release);
+                lane.ring[0].seq.store(jump as u32, Ordering::Release);
+                lane.ring[1]
+                    .seq
+                    .store((jump as u32).wrapping_add(1), Ordering::Release);
+            });
+
+            mailbox
+                .try_send(77)
+                .expect("empty ring after 2^31 advance must reload tail instead of reporting Full");
+            assert_eq!(
+                mailbox.observe_capacity(&receiver.usr),
+                Poll::Ready(Capacity::Available)
+            );
+            let drained = receiver.drain();
+            assert_eq!(drained.user, [77]);
+            owner.close_admission();
+            drop(control);
+        }
+
+        #[test]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "test seeds bounded u32 slot tickets at MAX_TICKETS"
+        )]
+        fn ticket_counter_boundaries_enforce_max_tickets_and_preserve_sealed_cutoff() {
+            // User lane at `MAX_TICKETS`: refuses ticket exhaustion in release/debug
+            // without corrupting `tail`, and preserves the exact sealed cutoff on `drain`.
+            {
+                let (control, user, receiver) = channel::<(), u32>(Config::new(2));
+                let mask = receiver.usr.mask();
+                receiver.usr.head.store(MAX_TICKETS, Ordering::Release);
+                receiver.usr.tail.store(MAX_TICKETS, Ordering::Release);
+                for offset in 0..receiver.usr.ring.len() {
+                    let pos = MAX_TICKETS + offset as u64;
+                    receiver.usr.ring[(pos as usize) & mask]
+                        .seq
+                        .store(pos as u32, Ordering::Release);
+                }
+                let exhausted = catch_unwind(AssertUnwindSafe(|| user.try_send(1)));
+                assert!(exhausted.is_err());
+                assert_eq!(receiver.usr.tail.load(Ordering::Acquire), MAX_TICKETS);
+
+                let drained = receiver.drain();
+                assert!(drained.user.is_empty());
+                assert_eq!(
+                    user.lane.tail.load(Ordering::Acquire),
+                    MAX_TICKETS | TAIL_CLOSED
+                );
+                assert!(matches!(user.try_send(2), Err(TrySendError::Closed(2))));
+                assert_eq!(
+                    user.lane.tail.load(Ordering::Acquire),
+                    MAX_TICKETS | TAIL_CLOSED
+                );
+                drop((control, user));
+            }
+
+            // Control lane at `MAX_TICKETS`: refuses ticket exhaustion without advancing
+            // `tail`, and post-drain sends do not increment the sealed `tail`.
+            {
+                let (control, user, mut receiver) = channel::<u32, ()>(Config::new(2));
+                let block_idx = MAX_TICKETS / CBLOCK_U64;
+                unsafe { (*receiver.ctl_block).idx = block_idx };
+                receiver.ctl_head = MAX_TICKETS;
+                receiver.ctl.consumed.store(MAX_TICKETS, Ordering::Release);
+                receiver.ctl.tail.store(MAX_TICKETS, Ordering::Release);
+
+                let exhausted = catch_unwind(AssertUnwindSafe(|| control.send(1)));
+                assert!(exhausted.is_err());
+                assert_eq!(control.lane.tail.load(Ordering::Acquire), MAX_TICKETS);
+
+                let drained = receiver.drain();
+                assert!(drained.control.is_empty());
+                assert_eq!(
+                    control.lane.tail.load(Ordering::Acquire),
+                    MAX_TICKETS | TAIL_CLOSED
+                );
+                assert!(matches!(control.send(2), Err(ControlClosed(2))));
+                assert_eq!(
+                    control.lane.tail.load(Ordering::Acquire),
+                    MAX_TICKETS | TAIL_CLOSED
+                );
                 drop((control, user));
             }
         }
