@@ -36,12 +36,16 @@ use std::mem::{MaybeUninit, replace};
 use std::task::Poll;
 
 #[cfg(not(loom))]
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 #[cfg(not(loom))]
 use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use loom::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
@@ -239,6 +243,71 @@ pub enum Capacity {
     Closed,
 }
 
+/// Outcome of [`MailboxRef::send_retained`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedSend {
+    /// The message was taken once from the caller's slot and published to the ring.
+    Admitted,
+    /// Mailbox admission closed or consumer teardown won before publication;
+    /// the caller's slot retains its exact original value.
+    Closed,
+    /// The caller's slot was `None`; refused without acquiring an admission permit.
+    Empty,
+}
+
+/// Top bit of a lane's 64-bit `tail` ticket counter, set atomically at consumer
+/// teardown to seal ticket reservation at the exact teardown cut on both 32-bit
+/// and 64-bit targets (`2^63` ticket headroom before reaching the seal bit).
+const TAIL_CLOSED: u64 = 1u64 << 63;
+
+/// Control-slot states for linearizable publication versus teardown cut.
+const CSLOT_EMPTY: u8 = 0;
+const CSLOT_PUBLISHED: u8 = 1;
+const CSLOT_CANCELLED: u8 = 2;
+const CSLOT_CONSUMED: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushOutcome {
+    Published,
+    Full,
+    Closed,
+}
+
+#[cfg(all(test, not(loom)))]
+mod test_hooks {
+    use std::cell::Cell;
+
+    type TicketHook = Box<dyn FnOnce(u64)>;
+
+    thread_local! {
+        static USER_CLAIM_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
+        static CONTROL_CLAIM_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn install_user_claim_hook(hook: impl FnOnce(u64) + 'static) {
+        USER_CLAIM_HOOK.with(|slot| slot.set(Some(Box::new(hook))));
+    }
+
+    pub(super) fn install_control_claim_hook(hook: impl FnOnce(u64) + 'static) {
+        CONTROL_CLAIM_HOOK.with(|slot| slot.set(Some(Box::new(hook))));
+    }
+
+    #[inline]
+    pub(super) fn on_user_ticket_claimed(pos: u64) {
+        if let Some(hook) = USER_CLAIM_HOOK.with(Cell::take) {
+            hook(pos);
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_control_ticket_claimed(pos: u64) {
+        if let Some(hook) = CONTROL_CLAIM_HOOK.with(Cell::take) {
+            hook(pos);
+        }
+    }
+}
+
 /// State shared by both lanes and the consumer: the single wakeup point and
 /// the consumer-liveness flag.
 struct Core {
@@ -258,8 +327,9 @@ impl Core {
 /// One slot of the user ring. `seq` is the Vyukov ticket, stored as `u32`
 /// (all ticket arithmetic is mod 2^32; the live-ticket window is bounded by
 /// `ring.len() < 2^31`, so truncation is sound): it equals the slot's
-/// position when free and `position + 1` once published. The narrow ticket
-/// halves slot memory for small `U`.
+/// position when free, `position + 1` once published, and `position - 1`
+/// if cancelled at a consumer teardown cut before publication. The narrow
+/// ticket halves slot memory for small `U`.
 struct Slot<U> {
     seq: AtomicU32,
     val: std::cell::UnsafeCell<MaybeUninit<U>>,
@@ -276,10 +346,11 @@ struct UserLane<U> {
     /// Ring slots, `ring.len()` is the capacity (min 1) rounded up to a
     /// power of two.
     ring: Box<[Slot<U>]>,
-    /// Next claim ticket for producers (multi-producer CAS).
-    tail: AtomicUsize,
+    /// Next claim ticket for producers (multi-producer CAS), with [`TAIL_CLOSED`]
+    /// OR'd in at consumer teardown to establish the linearizable cut.
+    tail: AtomicU64,
     /// Next pop ticket; written only by the single consumer.
-    head: AtomicUsize,
+    head: AtomicU64,
     /// Producer wakeup; each release wakes a registration or stores a permit.
     send_notify: Notify,
     /// Broadcast capacity observations independently of parked senders.
@@ -290,11 +361,12 @@ struct UserLane<U> {
 }
 
 // SAFETY: the ring protocol is the standard bounded-queue ticket discipline —
-// a slot's value is written before its `seq` is published (Release) and read
-// only after observing the published `seq` (Acquire); the consumer alone
-// advances `head`, producers alone advance `tail`, and a slot is reused only
-// after the consumer re-tickets it. `U` crosses threads only through that
-// protocol, so `U: Send` suffices.
+// a slot's value is written before its `seq` is published (AcqRel) and read by
+// the consumer only after observing the published `seq` (Acquire); if consumer
+// teardown cancels an unpublished slot (`pos -> pos - 1`), neither the consumer
+// nor `UserLane::drop` ever touches `slot.val`, leaving exclusive access with
+// the claiming producer to recover its value. `U` crosses threads only through
+// that protocol, so `U: Send` suffices.
 unsafe impl<U: Send> Send for UserLane<U> {}
 unsafe impl<U: Send> Sync for UserLane<U> {}
 
@@ -304,7 +376,11 @@ impl<U> UserLane<U> {
         self.ring.len() - 1
     }
 
-    /// Try to enqueue `v`; on failure hands `v` back (ring full).
+    /// Try to publish `*item` into the ring.
+    ///
+    /// Takes `*item` if and only if publication wins before any consumer
+    /// teardown cut (`PushOutcome::Published`). On `Full` or `Closed`, `*item`
+    /// retains its exact original value.
     #[inline]
     #[allow(
         clippy::cast_possible_truncation,
@@ -312,34 +388,69 @@ impl<U> UserLane<U> {
         clippy::comparison_chain,
         reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
     )]
-    fn try_push(&self, v: U) -> Result<(), U> {
+    fn try_push_option(&self, item: &mut Option<U>) -> PushOutcome {
+        debug_assert!(item.is_some());
         let mask = self.mask();
         let mut pos = self.tail.load(Ordering::Acquire);
         loop {
-            // SAFETY: `pos & mask` is always in bounds.
-            let slot = unsafe { self.ring.get_unchecked(pos & mask) };
+            if (pos & TAIL_CLOSED) != 0 {
+                return PushOutcome::Closed;
+            }
+            // SAFETY: `(pos as usize) & mask` is always in bounds.
+            let slot = unsafe { self.ring.get_unchecked((pos as usize) & mask) };
             let seq = slot.seq.load(Ordering::Acquire);
             let pos32 = pos as u32;
             let diff = seq.wrapping_sub(pos32) as i32;
             if diff == 0 {
+                debug_assert_eq!(
+                    (pos + 1) & TAIL_CLOSED,
+                    0,
+                    "user lane ticket counter exhausted"
+                );
                 match self.tail.compare_exchange_weak(
                     pos,
-                    pos.wrapping_add(1),
+                    pos + 1,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        // SAFETY: we claimed cycle `pos` of this slot; the
-                        // free `seq` ticket proves the previous occupant was
-                        // consumed, so we hold exclusive access.
+                        #[cfg(all(test, not(loom)))]
+                        test_hooks::on_user_ticket_claimed(pos);
+
+                        let v = item.take().expect("try_push_option requires Some");
+                        // SAFETY: we exclusively claimed cycle `pos` of this slot;
+                        // the free `seq` ticket proves any previous occupant was
+                        // consumed. The consumer reads `slot.val` ONLY after
+                        // observing `seq == pos32 + 1` (Acquire), and `UserLane::drop`
+                        // drops `slot.val` ONLY when `seq == pos32 + 1`. If consumer
+                        // teardown cancels this slot (`pos32 -> pos32 - 1`), neither
+                        // the consumer nor `UserLane::drop` ever touches `slot.val`,
+                        // so this producer retains exclusive access to recover `v`.
                         unsafe { slot.val.get().write(MaybeUninit::new(v)) };
-                        slot.seq.store(pos32.wrapping_add(1), Ordering::Release);
-                        return Ok(());
+                        match slot.seq.compare_exchange(
+                            pos32,
+                            pos32.wrapping_add(1),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => return PushOutcome::Published,
+                            Err(actual) => {
+                                debug_assert_eq!(actual, pos32.wrapping_sub(1));
+                                let recovered = unsafe { slot.val.get().read().assume_init() };
+                                *item = Some(recovered);
+                                return PushOutcome::Closed;
+                            }
+                        }
                     }
                     Err(actual) => pos = actual,
                 }
             } else if diff < 0 {
-                return Err(v); // slot still occupied → full
+                if self.core.consumer_gone.load(Ordering::Acquire)
+                    || (self.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0
+                {
+                    return PushOutcome::Closed;
+                }
+                return PushOutcome::Full;
             } else {
                 pos = self.tail.load(Ordering::Acquire);
             }
@@ -357,8 +468,8 @@ impl<U> UserLane<U> {
         let head = if retained_user.is_some() {
             head.wrapping_sub(1)
         } else {
-            // SAFETY: `head & mask` is always in bounds.
-            let slot = unsafe { self.ring.get_unchecked(head & self.mask()) };
+            // SAFETY: `(head as usize) & mask` is always in bounds.
+            let slot = unsafe { self.ring.get_unchecked((head as usize) & self.mask()) };
             let head32 = head as u32;
             if slot.seq.load(Ordering::Acquire) != head32.wrapping_add(1) {
                 return None;
@@ -404,11 +515,11 @@ impl<U> Drop for UserLane<U> {
     )]
     fn drop(&mut self) {
         // Quiescent: all senders and the consumer are gone, so `head..tail`
-        // are exactly the published-but-unconsumed items.
+        // contains at most the published-but-unconsumed items.
         let head = self.head.load(Ordering::Relaxed); // quiescent: &mut self
-        let tail = self.tail.load(Ordering::Relaxed); // quiescent: &mut self
+        let tail = self.tail.load(Ordering::Relaxed) & !TAIL_CLOSED; // quiescent: &mut self
         for pos in head..tail {
-            let slot = &self.ring[pos & self.mask()];
+            let slot = &self.ring[(pos as usize) & self.mask()];
             if slot.seq.load(Ordering::Relaxed) == (pos as u32).wrapping_add(1) {
                 // SAFETY: published and never consumed; exclusive `&mut self`.
                 // `assume_init_drop` drops the CONTENTS — a plain
@@ -421,7 +532,7 @@ impl<U> Drop for UserLane<U> {
 }
 
 /// Slots per control block. Blocks are single-use (never reused), so a slot
-/// needs no Vyukov ticket — just a publish flag. Under `cfg(loom)` the
+/// needs no Vyukov ticket — just a lifecycle state byte. Under `cfg(loom)` the
 /// block is shrunk so the tiny model crosses block boundaries (linking,
 /// hint advance, and reclamation are all exercised).
 #[cfg(not(loom))]
@@ -429,17 +540,18 @@ const CBLOCK: usize = 64;
 /// `CBLOCK` under loom — see above.
 #[cfg(loom)]
 const CBLOCK: usize = 2;
+const CBLOCK_U64: u64 = CBLOCK as u64;
 
-/// One control slot: written once, published with `ready`.
+/// One control slot: written once, arbitrated via `state` (`CSLOT_*`).
 struct CSlot<C> {
-    ready: AtomicBool,
+    state: AtomicU8,
     val: std::cell::UnsafeCell<MaybeUninit<C>>,
 }
 
 /// A linked block of the control queue.
 struct CBlock<C> {
-    /// Global block index (`block_base = idx * CBLOCK`).
-    idx: usize,
+    /// Global block index (`block_base = idx * CBLOCK_U64`).
+    idx: u64,
     slots: [CSlot<C>; CBLOCK],
     next: AtomicPtr<CBlock<C>>,
 }
@@ -449,11 +561,11 @@ impl<C> CBlock<C> {
         clippy::unnecessary_box_returns,
         reason = "control blocks are immediately converted to stable raw pointers for the linked queue"
     )]
-    fn new(idx: usize) -> Box<Self> {
+    fn new(idx: u64) -> Box<Self> {
         Box::new(Self {
             idx,
             slots: std::array::from_fn(|_| CSlot {
-                ready: AtomicBool::new(false),
+                state: AtomicU8::new(CSLOT_EMPTY),
                 val: std::cell::UnsafeCell::new(MaybeUninit::uninit()),
             }),
             next: AtomicPtr::new(std::ptr::null_mut()),
@@ -466,8 +578,9 @@ impl<C> CBlock<C> {
 /// into their slot; the single consumer pops in ticket order lock-free.
 /// Control never shares the user ring, so a full ring can never delay it.
 struct ControlLane<C> {
-    /// Next claim ticket (multi-producer `fetch_add`; unbounded).
-    tail: AtomicUsize,
+    /// Next claim ticket (multi-producer `fetch_add`; unbounded), with [`TAIL_CLOSED`]
+    /// OR'd in at consumer teardown to establish the linearizable cut.
+    tail: AtomicU64,
     /// Highest linked block (best-effort hint; producers walk forward from
     /// it). Never points behind `first_block` (reclaim's `min` bound), so
     /// any value read here is a live block.
@@ -487,67 +600,98 @@ struct ControlLane<C> {
     in_flight: AtomicUsize,
     /// Tickets consumed, published by the consumer ONLY at teardown so the
     /// lane's `Drop` reclaims exactly the published-but-unconsumed items.
-    consumed: AtomicUsize,
+    consumed: AtomicU64,
     /// Live [`ControlSender`] handles; lane is closed when this reaches 0.
     senders: AtomicUsize,
+    /// Post-cut custody for [`ControlSender::send_map`] items whose one-way
+    /// `Input -> C` conversion completed while the consumer tore down.
+    abandoned_mapped: Mutex<Vec<C>>,
     core: Arc<Core>,
 }
 
-// SAFETY: a slot's value is written before `ready` is set (Release) and read
-// only after observing `ready` (Acquire); each ticket is claimed by exactly
-// one producer; blocks are linked before any of their slots are published
-// and freed only when all senders and the consumer are gone. `C` crosses
-// threads only through that protocol, so `C: Send` suffices.
+// SAFETY: a slot's value is written before `state` becomes `CSLOT_PUBLISHED`
+// (AcqRel) and read by the consumer only after observing `CSLOT_PUBLISHED`
+// (Acquire); if consumer teardown cancels an unpublished slot (`CSLOT_EMPTY ->
+// CSLOT_CANCELLED`), neither the consumer nor `ControlLane::drop` ever touches
+// `slot.val`, leaving exclusive access with the claiming producer to recover
+// its value. Blocks are freed only when safe (`reclaim` or `ControlLane::drop`).
+// `C` crosses threads only through that protocol, so `C: Send` suffices.
 unsafe impl<C: Send> Send for ControlLane<C> {}
 unsafe impl<C: Send> Sync for ControlLane<C> {}
 
 impl<C> ControlLane<C> {
-    /// Claim the next ticket and publish `item` into its slot.
-    fn push(&self, item: C) {
+    #[inline]
+    fn commit_slot(slot: &CSlot<C>, item: C) -> Result<(), C> {
+        // SAFETY: the ticket for `slot` was claimed exclusively by this push.
+        // The consumer reads `slot.val` ONLY after observing `CSLOT_PUBLISHED`
+        // (Acquire), and `ControlLane::drop` drops `slot.val` ONLY when
+        // `state == CSLOT_PUBLISHED`. If consumer teardown wins the cut
+        // (`CSLOT_EMPTY -> CSLOT_CANCELLED`), neither the consumer nor
+        // `ControlLane::drop` ever touches `slot.val`, so this push retains
+        // exclusive access to recover `item`.
+        unsafe { slot.val.get().write(MaybeUninit::new(item)) };
+        match slot.state.compare_exchange(
+            CSLOT_EMPTY,
+            CSLOT_PUBLISHED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(actual) => {
+                debug_assert_eq!(actual, CSLOT_CANCELLED);
+                let recovered = unsafe { slot.val.get().read().assume_init() };
+                Err(recovered)
+            }
+        }
+    }
+
+    /// Claim the next ticket before any teardown cut and publish `item` into
+    /// its slot, returning `Err(item)` if consumer teardown won at the cut.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
+    )]
+    fn try_push(&self, item: C) -> Result<(), C> {
         // Load the hint BEFORE claiming the ticket. `tail_block` always
         // points at a block containing an already-claimed ticket `t`, and
         // any ticket claimed after this load satisfies `pos >= tail > t`,
         // so `hint.idx <= t / CBLOCK <= pos / CBLOCK == want`: the hint's
-        // block is never BEYOND the ticket's block. (Claim-first ordering
-        // lets a preempted push resume with a hint beyond its ticket's
-        // block and publish into the wrong slot.)
+        // block is never BEYOND the ticket's block.
         let hint = self.tail_block.load(Ordering::SeqCst);
         let pos = self.tail.fetch_add(1, Ordering::AcqRel);
-        let want = pos / CBLOCK;
-        // SAFETY: `hint` is a live block: it contains a claimed ticket and
-        // `hint.idx <= want` by the ordering above.
-        if unsafe { &*hint }.idx == want {
-            // FAST PATH (steady state): the ticket lives in the hinted
-            // block, no walk. The block cannot be reclaimed before our
-            // publish: `reclaim` only frees blocks the consumer has fully
-            // crossed, and our ticket in it is not even published yet, so
-            // the consumer's cursor cannot pass it.
-            let slot = unsafe { &(*hint).slots[pos % CBLOCK] };
-            unsafe { slot.val.get().write(MaybeUninit::new(item)) };
-            slot.ready.store(true, Ordering::Release);
-            return;
+        if (pos & TAIL_CLOSED) != 0 {
+            // Post-cut `fetch_add`s return immediately without linking blocks
+            // or mutating any slot away from `CSLOT_EMPTY`; only threads that
+            // already passed `consumer_gone` before teardown reach here.
+            return Err(item);
         }
-        // SLOW PATH (block crossing): the walk passes through intermediate
-        // blocks, which the consumer may reclaim once it has crossed them —
-        // register in-flight so `reclaim` provably holds off (see
-        // `reclaim`), THEN take a provably-live hint. The inc is ordered
-        // before the hint loads below, so any hint this push walks from is
-        // covered by the in_flight guard; the initial `hint` may be stale
-        // and is never dereferenced here.
+
+        #[cfg(all(test, not(loom)))]
+        test_hooks::on_control_ticket_claimed(pos);
+
+        let want = pos / CBLOCK_U64;
+        // SAFETY: `hint` is a live block: it contains a claimed ticket and
+        // `hint.idx <= want` by the ordering above; `Consumer::drain` never
+        // calls `reclaim`, and during `recv` the consumer's cursor cannot
+        // pass our unpublished ticket in `want`.
+        if unsafe { &*hint }.idx == want {
+            let slot = unsafe { &(*hint).slots[(pos % CBLOCK_U64) as usize] };
+            return Self::commit_slot(slot, item);
+        }
+        // SLOW PATH (block crossing): register in-flight so `reclaim` holds
+        // off, THEN take a provably-live hint.
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let mut b = self.tail_block.load(Ordering::SeqCst);
         // SAFETY: `b` is live: `tail_block` never points behind the
         // consumer's reclaim frontier, and `in_flight >= 1` blocks new
         // frees for the rest of this push.
         if unsafe { &*b }.idx > want {
-            // Another producer advanced `tail_block` past our ticket's
-            // block; walk from the reclaim frontier instead (also live,
-            // via the SeqCst chain documented in `reclaim`).
             b = self.first_block.load(Ordering::SeqCst);
         }
         // Advance the block chain to the block containing `pos`, linking
-        // fresh blocks as needed. Racing linkers: exactly one CAS wins per
-        // `next` pointer; losers free their spare block.
+        // fresh blocks as needed. Racing linkers (including `Consumer::drain`
+        // establishing a teardown cut across a block boundary): exactly one
+        // CAS wins per `next` pointer; losers free their spare block.
         while unsafe { &*b }.idx < want {
             let next = unsafe { &*b }.next.load(Ordering::Acquire);
             if next.is_null() {
@@ -575,14 +719,12 @@ impl<C> ControlLane<C> {
                 .compare_exchange(b, next, Ordering::SeqCst, Ordering::SeqCst);
             b = next;
         }
-        // SAFETY: `b` is the block containing `pos` (the walk terminates
-        // with `b.idx == want`); `b` and every block the walk touched are
-        // live under the in_flight guard; the ticket is unique to this
-        // push, so we hold exclusive access to the slot.
-        let slot = unsafe { &(*b).slots[pos % CBLOCK] };
-        unsafe { slot.val.get().write(MaybeUninit::new(item)) };
-        slot.ready.store(true, Ordering::Release);
+        // SAFETY: `b` is the block containing `pos` (`b.idx == want`), live
+        // under the `in_flight` guard and `Arc<ControlLane>`.
+        let slot = unsafe { &(*b).slots[(pos % CBLOCK_U64) as usize] };
+        let result = Self::commit_slot(slot, item);
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        result
     }
 
     /// Free fully-consumed blocks behind `cursor` (the consumer's current
@@ -666,19 +808,26 @@ impl<C> ControlLane<C> {
 }
 
 impl<C> Drop for ControlLane<C> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
+    )]
     fn drop(&mut self) {
         // Quiescent: all senders and the consumer are gone. Reclaim every
         // published-but-unconsumed slot, then free the remaining chain
         // (blocks the consumer already freed are behind `free_anchor`).
+        // Any post-cut `fetch_add` increments in `tail & !TAIL_CLOSED` never
+        // set `CSLOT_PUBLISHED` or linked extra blocks, so walking linked
+        // blocks and checking `CSLOT_PUBLISHED` is exact.
         let consumed = self.consumed.load(Ordering::Relaxed); // quiescent: &mut self
-        let tail = self.tail.load(Ordering::Relaxed); // quiescent: &mut self
+        let tail = self.tail.load(Ordering::Relaxed) & !TAIL_CLOSED; // quiescent: &mut self
         let mut b = self.free_anchor.load(Ordering::Relaxed); // quiescent: &mut self
         while !b.is_null() {
             let block = unsafe { Box::from_raw(b) };
-            let base = block.idx * CBLOCK;
-            for pos in base.max(consumed)..(base + CBLOCK).min(tail) {
-                let slot = &block.slots[pos % CBLOCK];
-                if slot.ready.load(Ordering::Relaxed) {
+            let base = block.idx * CBLOCK_U64;
+            for pos in base.max(consumed)..(base + CBLOCK_U64).min(tail) {
+                let slot = &block.slots[(pos % CBLOCK_U64) as usize];
+                if slot.state.load(Ordering::Relaxed) == CSLOT_PUBLISHED {
                     // SAFETY: published and never consumed; exclusive ownership.
                     // `assume_init_drop` drops the CONTENTS — see
                     // `UserLane::drop`.
@@ -723,15 +872,32 @@ impl<C> ControlSender<C> {
     /// Enqueue a control signal. Never blocks (the lane is unbounded).
     ///
     /// # Errors
-    /// Returns [`ControlClosed`] carrying `item` if the consumer is gone.
+    /// Returns [`ControlClosed`] carrying `item` if the consumer is gone or
+    /// its teardown cut won before publication.
     pub fn send(&self, item: C) -> Result<(), ControlClosed<C>> {
-        self.send_map(item, core::convert::identity)
+        if self.lane.core.consumer_gone.load(Ordering::Acquire) {
+            return Err(ControlClosed(item));
+        }
+        match self.lane.try_push(item) {
+            Ok(()) => {
+                self.lane.core.wake_consumer();
+                Ok(())
+            }
+            Err(rejected) => Err(ControlClosed(rejected)),
+        }
     }
 
     /// Map an owned input into a control signal after checking admission.
     ///
-    /// Accepted signals follow the same queue-transfer contract as [`Self::send`].
-    /// Consumer closure during mapping does not turn that transfer into rejection.
+    /// If `map` completes while the consumer is still open and wins before any
+    /// teardown cut, the mapped signal enters the queue in FIFO order just like
+    /// [`Self::send`]. If consumer teardown occurs during or immediately after
+    /// `map` (once the one-way `Input -> C` conversion has already consumed
+    /// `input`), closure does not turn that irreversible conversion into
+    /// rejection: custody of the mapped `C` transfers to the lane's unconsumed
+    /// tail to be dropped when [`ControlLane`] drops, rather than appearing in a
+    /// [`Consumer::drain`] that already cut the lane.
+    ///
     /// Mapping runs synchronously before a queue slot is claimed; its panic cannot
     /// leave an unpublished slot. The supplied mapping may itself block or panic.
     /// Keep all values requiring rejection custody in `input`, rather than owned
@@ -739,17 +905,31 @@ impl<C> ControlSender<C> {
     ///
     /// # Errors
     /// Returns the complete original input without invoking `map` when the
-    /// consumer is already gone.
+    /// consumer is already gone or sealed.
     pub fn send_map<Input, Map>(&self, input: Input, map: Map) -> Result<(), ControlClosed<Input>>
     where
         Map: FnOnce(Input) -> C,
     {
-        if self.lane.core.consumer_gone.load(Ordering::Acquire) {
+        if self.lane.core.consumer_gone.load(Ordering::Acquire)
+            || (self.lane.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0
+        {
             return Err(ControlClosed(input));
         }
-        self.lane.push(map(input));
-        self.lane.core.wake_consumer();
-        Ok(())
+        let mapped = map(input);
+        match self.lane.try_push(mapped) {
+            Ok(()) => {
+                self.lane.core.wake_consumer();
+                Ok(())
+            }
+            Err(unconsumed) => {
+                self.lane
+                    .abandoned_mapped
+                    .lock()
+                    .expect("abandoned control tail poisoned")
+                    .push(unconsumed);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -778,6 +958,79 @@ impl<U> Drop for UserSender<U> {
 }
 
 impl<U> UserSender<U> {
+    #[cfg(not(loom))]
+    async fn send_option(&self, item: &mut Option<U>) -> RetainedSend {
+        let lane = &self.lane;
+        loop {
+            if lane.core.consumer_gone.load(Ordering::Acquire) {
+                return RetainedSend::Closed;
+            }
+            match lane.try_push_option(item) {
+                PushOutcome::Published => {
+                    lane.core.wake_consumer();
+                    return RetainedSend::Admitted;
+                }
+                PushOutcome::Closed => return RetainedSend::Closed,
+                PushOutcome::Full => {}
+            }
+            // Ring full: register before rechecking. A concurrent capacity
+            // release or consumer teardown wakes this registration or leaves a permit.
+            let notified = lane.send_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match lane.try_push_option(item) {
+                PushOutcome::Published => {
+                    lane.core.wake_consumer();
+                    return RetainedSend::Admitted;
+                }
+                PushOutcome::Closed => return RetainedSend::Closed,
+                PushOutcome::Full => {}
+            }
+            if lane.core.consumer_gone.load(Ordering::Acquire) {
+                return RetainedSend::Closed;
+            }
+            notified.await;
+            if lane.core.consumer_gone.load(Ordering::Acquire) {
+                return RetainedSend::Closed;
+            }
+        }
+    }
+
+    #[cfg(loom)]
+    fn send_option_blocking(&self, item: &mut Option<U>) -> RetainedSend {
+        let lane = &self.lane;
+        loop {
+            if lane.core.consumer_gone.load(Ordering::Acquire) {
+                return RetainedSend::Closed;
+            }
+            match lane.try_push_option(item) {
+                PushOutcome::Published => {
+                    lane.core.wake_consumer();
+                    return RetainedSend::Admitted;
+                }
+                PushOutcome::Closed => return RetainedSend::Closed,
+                PushOutcome::Full => {}
+            }
+            // Register before rechecking, matching the async producer.
+            lane.send_notify.enable();
+            match lane.try_push_option(item) {
+                PushOutcome::Published => {
+                    lane.core.wake_consumer();
+                    return RetainedSend::Admitted;
+                }
+                PushOutcome::Closed => return RetainedSend::Closed,
+                PushOutcome::Full => {}
+            }
+            if lane.core.consumer_gone.load(Ordering::Acquire) {
+                return RetainedSend::Closed;
+            }
+            lane.send_notify.wait();
+            if lane.core.consumer_gone.load(Ordering::Acquire) {
+                return RetainedSend::Closed;
+            }
+        }
+    }
+
     /// Enqueue a user message, awaiting capacity (backpressure).
     ///
     /// The send linearizes at the ring-slot publish. If the consumer is
@@ -790,44 +1043,13 @@ impl<U> UserSender<U> {
     /// including when teardown releases a send blocked on a full ring.
     #[cfg(not(loom))]
     pub async fn send(&self, item: U) -> Result<(), UserClosed<U>> {
-        let lane = &self.lane;
-        let mut item = item;
-        loop {
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
-                return Err(UserClosed(item));
-            }
-            match lane.try_push(item) {
-                Ok(()) => {
-                    lane.core.wake_consumer();
-                    return Ok(());
-                }
-                Err(v) => item = v,
-            }
-            // Ring full: register before rechecking. A concurrent capacity
-            // release wakes this registration or leaves a permit.
-            let notified = lane.send_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match lane.try_push(item) {
-                Ok(()) => {
-                    lane.core.wake_consumer();
-                    return Ok(());
-                }
-                Err(v) => item = v,
-            }
-            // Check teardown again after registering and retrying delivery.
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
-                // Teardown raced the registration seam: the item never
-                // linearized (every push attempt handed it back), so it
-                // returns to the caller, exactly once.
-                return Err(UserClosed(item));
-            }
-            notified.await;
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
-                // Teardown released this parked waiter before the item
-                // linearized: return it to the caller, exactly once.
-                return Err(UserClosed(item));
-            }
+        let mut slot = Some(item);
+        match self.send_option(&mut slot).await {
+            RetainedSend::Admitted => Ok(()),
+            RetainedSend::Closed => Err(UserClosed(
+                slot.take().expect("closed send retains its original item"),
+            )),
+            RetainedSend::Empty => unreachable!("slot was initialized with Some"),
         }
     }
 
@@ -838,39 +1060,13 @@ impl<U> UserSender<U> {
     #[cfg(loom)]
     #[doc(hidden)]
     pub fn send_blocking(&self, item: U) -> Result<(), UserClosed<U>> {
-        let lane = &self.lane;
-        let mut item = item;
-        loop {
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
-                return Err(UserClosed(item));
-            }
-            match lane.try_push(item) {
-                Ok(()) => {
-                    lane.core.wake_consumer();
-                    return Ok(());
-                }
-                Err(v) => item = v,
-            }
-            // Register before rechecking, matching the async producer.
-            lane.send_notify.enable();
-            match lane.try_push(item) {
-                Ok(()) => {
-                    lane.core.wake_consumer();
-                    return Ok(());
-                }
-                Err(v) => item = v,
-            }
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
-                // Teardown raced the post-registration re-check: the item
-                // never linearized, so it returns to the caller.
-                return Err(UserClosed(item));
-            }
-            lane.send_notify.wait();
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
-                // Teardown released this parked waiter before the item
-                // linearized: return it to the caller, exactly once.
-                return Err(UserClosed(item));
-            }
+        let mut slot = Some(item);
+        match self.send_option_blocking(&mut slot) {
+            RetainedSend::Admitted => Ok(()),
+            RetainedSend::Closed => Err(UserClosed(
+                slot.take().expect("closed send retains its original item"),
+            )),
+            RetainedSend::Empty => unreachable!("slot was initialized with Some"),
         }
     }
 
@@ -884,12 +1080,20 @@ impl<U> UserSender<U> {
         if self.lane.core.consumer_gone.load(Ordering::Acquire) {
             return Err(TrySendError::Closed(item));
         }
-        match self.lane.try_push(item) {
-            Ok(()) => {
+        let mut slot = Some(item);
+        match self.lane.try_push_option(&mut slot) {
+            PushOutcome::Published => {
                 self.lane.core.wake_consumer();
                 Ok(())
             }
-            Err(v) => Err(TrySendError::Full(v)),
+            PushOutcome::Full => Err(TrySendError::Full(
+                slot.take()
+                    .expect("full try_push retains its original item"),
+            )),
+            PushOutcome::Closed => Err(TrySendError::Closed(
+                slot.take()
+                    .expect("closed try_push retains its original item"),
+            )),
         }
     }
 
@@ -1033,7 +1237,10 @@ impl<U> MailboxRef<U> {
                     return Poll::Ready(Capacity::Closed);
                 }
                 let position = lane.tail.load(Ordering::Acquire);
-                let sequence = lane.ring[position & lane.mask()]
+                if (position & TAIL_CLOSED) != 0 {
+                    return Poll::Ready(Capacity::Closed);
+                }
+                let sequence = lane.ring[(position as usize) & lane.mask()]
                     .seq
                     .load(Ordering::Acquire);
                 sequence.wrapping_sub(position as u32) as i32
@@ -1041,7 +1248,14 @@ impl<U> MailboxRef<U> {
             match ticket_difference.cmp(&0) {
                 TicketOrder::Equal => return Poll::Ready(Capacity::Available),
                 TicketOrder::Greater => continue,
-                TicketOrder::Less => return Poll::Pending,
+                TicketOrder::Less => {
+                    if lane.core.consumer_gone.load(Ordering::Acquire)
+                        || (lane.tail.load(Ordering::Acquire) & TAIL_CLOSED) != 0
+                    {
+                        return Poll::Ready(Capacity::Closed);
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }
@@ -1105,6 +1319,41 @@ impl<U> MailboxRef<U> {
             return Err(UserClosed(item));
         };
         sender.send(item).await
+    }
+
+    /// Deliver one message from `item`, awaiting bounded-lane capacity while
+    /// retaining the message in `item` until ring publication.
+    ///
+    /// An empty slot (`item.is_none()`) is refused immediately with
+    /// [`RetainedSend::Empty`] without acquiring an admission permit.
+    /// Otherwise, the first poll acquires one counting pre-close admission
+    /// permit and holds it across capacity waits; dropping the pending future
+    /// or losing to admission closure / consumer teardown leaves the exact
+    /// original value in `*item` and releases any held permit. Accepted
+    /// delivery takes `*item` once at ring publication (`*item` becomes `None`)
+    /// and returns [`RetainedSend::Admitted`].
+    #[cfg(not(loom))]
+    pub async fn send_retained(&self, item: &mut Option<U>) -> RetainedSend {
+        if item.is_none() {
+            return RetainedSend::Empty;
+        }
+        let Some(sender) = self.acquire_sender() else {
+            return RetainedSend::Closed;
+        };
+        sender.send_option(item).await
+    }
+
+    /// Blocking twin of [`Self::send_retained`], compiled ONLY under `cfg(loom)`.
+    #[cfg(loom)]
+    #[doc(hidden)]
+    pub fn send_retained_blocking(&self, item: &mut Option<U>) -> RetainedSend {
+        if item.is_none() {
+            return RetainedSend::Empty;
+        }
+        let Some(sender) = self.acquire_sender() else {
+            return RetainedSend::Closed;
+        };
+        sender.send_option_blocking(item)
     }
 
     /// Try to deliver one message without waiting for capacity.
@@ -1211,7 +1460,7 @@ macro_rules! pop_control {
         // only strictly behind it; the chain anchor lives until lane drop,
         // and the consumer holds an Arc on the lane).
         let b = unsafe { &*block };
-        if $slf.ctl_head == (b.idx + 1) * CBLOCK {
+        if $slf.ctl_head == (b.idx + 1) * CBLOCK_U64 {
             // Crossed a block boundary: the next block is linked before any
             // of its slots are published, so `null` means the lane is empty.
             let next = b.next.load(Ordering::Acquire);
@@ -1223,11 +1472,11 @@ macro_rules! pop_control {
                 // anything older) once no push can hold a hint into it.
                 $slf.ctl.reclaim(next);
                 block = next;
-                // SAFETY: as above; `ctl_head % CBLOCK` is in bounds.
-                let slot = unsafe { &(*block).slots[$slf.ctl_head % CBLOCK] };
-                if slot.ready.load(Ordering::Acquire) {
-                    // SAFETY: `ready` (Acquire) orders the producer's write
-                    // before this read; only the consumer pops, and each
+                // SAFETY: as above; `(ctl_head % CBLOCK_U64) as usize` is in bounds.
+                let slot = unsafe { &(*block).slots[($slf.ctl_head % CBLOCK_U64) as usize] };
+                if slot.state.load(Ordering::Acquire) == CSLOT_PUBLISHED {
+                    // SAFETY: `CSLOT_PUBLISHED` (Acquire) orders the producer's
+                    // write before this read; only the consumer pops, and each
                     // slot is published once.
                     let v = unsafe { slot.val.get().read().assume_init() };
                     $slf.ctl_head = $slf.ctl_head.wrapping_add(1);
@@ -1237,9 +1486,9 @@ macro_rules! pop_control {
                 }
             }
         } else {
-            // SAFETY: as above; `ctl_head % CBLOCK` is in bounds.
-            let slot = unsafe { &(*block).slots[$slf.ctl_head % CBLOCK] };
-            let __r = slot.ready.load(Ordering::Acquire);
+            // SAFETY: as above; `(ctl_head % CBLOCK_U64) as usize` is in bounds.
+            let slot = unsafe { &(*block).slots[($slf.ctl_head % CBLOCK_U64) as usize] };
+            let __r = slot.state.load(Ordering::Acquire) == CSLOT_PUBLISHED;
             if __r {
                 // SAFETY: as above.
                 let v = unsafe { slot.val.get().read().assume_init() };
@@ -1264,7 +1513,7 @@ pub struct Consumer<C, U> {
     /// streak; never exceeds `aging_cap`).
     consec_control: usize,
     /// Consumer-side control pop ticket (plain counter, no atomic).
-    ctl_head: usize,
+    ctl_head: u64,
     /// Block containing `ctl_head`; consumer-only. Blocks strictly behind
     /// it are reclaimed by `ControlLane::reclaim` as the cursor crosses
     /// boundaries; the cursor block itself is freed at lane drop.
@@ -1285,12 +1534,6 @@ impl<C, U> Unpin for Consumer<C, U> {}
 unsafe impl<C: Send, U: Send> Send for Consumer<C, U> {}
 
 impl<C, U> Consumer<C, U> {
-    /// Pop the next published control in ticket order. Consumer-only.
-    #[inline]
-    fn pop_control(&mut self) -> Option<C> {
-        pop_control!(self)
-    }
-
     /// Receive the next item.
     ///
     /// Returns `None` once both lanes are closed and empty.
@@ -1656,62 +1899,172 @@ impl<C, U> Consumer<C, U> {
     /// Consume the consumer and return everything still queued on both lanes,
     /// in FIFO order (P6 teardown seam).
     ///
-    /// # Teardown race
+    /// # Teardown cut
     ///
-    /// A send's linearization point is the ring-slot publish inside
-    /// `UserLane::try_push`. A `UserSender::send` parked on a full lane at
-    /// this moment is RELEASED with its payload: it never linearized, so it
-    /// resolves `Err(UserClosed(item))` and the item comes back to the
-    /// caller exactly once. A send whose publish completed before it
-    /// observed teardown resolves `Ok(())`; its item is owned by the lane —
-    /// collected here if still queued, or dropped with the lane otherwise.
-    /// Pinned by `tests/teardown_oracle.rs` and
-    /// `edge_cases::drain_teardown_race_releases_blocked_sender_with_payload`.
+    /// Establishes an explicit linearizable teardown cut across both lanes:
+    /// ticket allocation is sealed and each already-reserved unread slot up to
+    /// the cut is atomically either observed as published (and returned here in
+    /// lane order) or cancelled before publication (so a losing [`UserSender`],
+    /// [`UserAnchor`], [`MailboxRef`], or [`ControlSender::send`] retains and
+    /// returns its exact original input without waiting for future polls; see
+    /// [`ControlSender::send_map`] for the post-conversion mapping exception).
     #[must_use]
+    pub fn drain(mut self) -> Drained<C, U> {
+        let mut control = Vec::new();
+        let mut user = Vec::new();
+        if !self.core.consumer_gone.swap(true, Ordering::AcqRel) {
+            let ctl_cut_tail = self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
+            let usr_cut_tail = self.usr.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
+            // Resolve every in-flight slot in-place FIRST, then notify waiters
+            // BEFORE moving published items out of the lanes so a panicking
+            // foreign waker keeps queued originals owned by their lanes until
+            // all lane handles drop.
+            self.cut_control_in_place(ctl_cut_tail);
+            self.cut_user_in_place(usr_cut_tail);
+            self.notify_teardown();
+            self.collect_cut_control(ctl_cut_tail, &mut control);
+            self.collect_cut_user(usr_cut_tail, &mut user);
+        }
+        Drained { control, user }
+    }
+
+    fn ensure_next_control_block(block: *mut CBlock<C>) -> *mut CBlock<C> {
+        let next = unsafe { &*block }.next.load(Ordering::Acquire);
+        if !next.is_null() {
+            return next;
+        }
+        let fresh = Box::into_raw(CBlock::new(unsafe { &*block }.idx + 1));
+        match unsafe { &*block }.next.compare_exchange(
+            std::ptr::null_mut(),
+            fresh,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => fresh,
+            Err(actual) => {
+                drop(unsafe { Box::from_raw(fresh) });
+                actual
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
+    )]
+    fn cut_control_in_place(&self, cut_tail: u64) {
+        let mut pos = self.ctl_head;
+        let mut block = self.ctl_block;
+        while pos < cut_tail {
+            let b = unsafe { &*block };
+            if pos == (b.idx + 1) * CBLOCK_U64 {
+                block = Self::ensure_next_control_block(block);
+            }
+            debug_assert_eq!(unsafe { &*block }.idx, pos / CBLOCK_U64);
+            let slot = unsafe { &(*block).slots[(pos % CBLOCK_U64) as usize] };
+            if let Err(actual) = slot.state.compare_exchange(
+                CSLOT_EMPTY,
+                CSLOT_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                debug_assert_eq!(actual, CSLOT_PUBLISHED);
+            }
+            pos += 1;
+        }
+        self.ctl.consumed.store(self.ctl_head, Ordering::Release);
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
+    )]
+    fn collect_cut_control(&mut self, cut_tail: u64, control: &mut Vec<C>) {
+        let mut pos = self.ctl_head;
+        let mut block = self.ctl_block;
+        while pos < cut_tail {
+            let b = unsafe { &*block };
+            if pos == (b.idx + 1) * CBLOCK_U64 {
+                block = unsafe { &*block }.next.load(Ordering::Acquire);
+                debug_assert!(!block.is_null());
+            }
+            let slot = unsafe { &(*block).slots[(pos % CBLOCK_U64) as usize] };
+            if slot.state.load(Ordering::Acquire) == CSLOT_PUBLISHED {
+                // SAFETY: `CSLOT_PUBLISHED` (Acquire) orders the producer's
+                // write before this read; exclusive consumer after cut.
+                let v = unsafe { slot.val.get().read().assume_init() };
+                slot.state.store(CSLOT_CONSUMED, Ordering::Relaxed);
+                control.push(v);
+            }
+            pos += 1;
+        }
+        self.ctl_head = cut_tail;
+        self.ctl_block = block;
+        self.ctl.consumed.store(cut_tail, Ordering::Release);
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
     )]
-    pub fn drain(mut self) -> Drained<C, U> {
-        self.teardown();
-        let mut control: Vec<C> = Vec::new();
-        while let Some(c) = self.pop_control() {
-            control.push(c);
-        }
-        let mut user = Vec::new();
-        user.extend(self.retained_user.take());
-        let mut head = self.usr.head.load(Ordering::Relaxed);
-        let tail = self.usr.tail.load(Ordering::Acquire);
-        while head < tail {
-            // SAFETY: `head & mask` is always in bounds.
-            let slot = unsafe { self.usr.ring.get_unchecked(head & self.usr.mask()) };
-            if slot.seq.load(Ordering::Acquire) != (head as u32).wrapping_add(1) {
-                break;
+    fn cut_user_in_place(&self, cut_tail: u64) {
+        let head = self.usr.head.load(Ordering::Relaxed);
+        let mask = self.usr.mask();
+        for pos in head..cut_tail {
+            // SAFETY: `(pos as usize) & mask` is always in bounds.
+            let slot = unsafe { self.usr.ring.get_unchecked((pos as usize) & mask) };
+            let pos32 = pos as u32;
+            if let Err(actual) = slot.seq.compare_exchange(
+                pos32,
+                pos32.wrapping_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                debug_assert_eq!(actual, pos32.wrapping_add(1));
             }
-            // SAFETY: published and unconsumed; the consumer is being torn
-            // down, so no other popper exists.
-            user.push(unsafe { slot.val.get().read().assume_init() });
-            head = head.wrapping_add(1);
         }
-        self.usr.head.store(head, Ordering::Relaxed);
-        // Republish the consumed ticket past everything collected above, so
-        // the lane's `Drop` does not reclaim items we just moved out.
-        self.ctl.consumed.store(self.ctl_head, Ordering::Release);
-        Drained { control, user }
     }
 
-    /// Idempotent teardown: flag the consumer gone, publish the consumed
-    /// control ticket so the lane's `Drop` reclaims exactly the unconsumed
-    /// tail, then release parked user senders (their pending park resolves
-    /// `Err(UserClosed(item))` — the item never linearized, so it returns
-    /// to the caller) and wake any parked `recv`.
-    fn teardown(&self) {
-        self.ctl.consumed.store(self.ctl_head, Ordering::Release);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
+    )]
+    fn collect_cut_user(&mut self, cut_tail: u64, user: &mut Vec<U>) {
+        user.extend(self.retained_user.take());
+        let head = self.usr.head.load(Ordering::Relaxed);
+        let mask = self.usr.mask();
+        for pos in head..cut_tail {
+            // SAFETY: `(pos as usize) & mask` is always in bounds.
+            let slot = unsafe { self.usr.ring.get_unchecked((pos as usize) & mask) };
+            let pos32 = pos as u32;
+            if slot.seq.load(Ordering::Acquire) == pos32.wrapping_add(1) {
+                // SAFETY: `pos32 + 1` (Acquire) orders the producer's write
+                // before this read; exclusive consumer after cut.
+                let v = unsafe { slot.val.get().read().assume_init() };
+                slot.seq.store(pos32.wrapping_sub(1), Ordering::Release);
+                user.push(v);
+            }
+        }
+        self.usr.head.store(cut_tail, Ordering::Relaxed);
+    }
+
+    /// Idempotent teardown: flag the consumer gone, seal both lanes' ticket
+    /// counters, cancel any reserved-but-unpublished slots while leaving
+    /// published tail items for lane `Drop`, then wake parked senders/observers.
+    fn teardown(&mut self) {
         if self.core.consumer_gone.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.usr.send_notify.notify_waiters();
+        let ctl_cut_tail = self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
+        let usr_cut_tail = self.usr.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
+        self.cut_control_in_place(ctl_cut_tail);
+        self.cut_user_in_place(usr_cut_tail);
+        self.notify_teardown();
+    }
+
+    fn notify_teardown(&self) {
         self.usr.capacity_notify.notify_waiters();
+        self.usr.send_notify.notify_waiters();
         self.core.notify.notify_one();
     }
 }
@@ -1760,19 +2113,20 @@ pub fn channel<C, U>(cfg: Config) -> (ControlSender<C>, UserSender<U>, Consumer<
     });
     let first_block = Box::into_raw(CBlock::new(0));
     let ctl = Arc::new(ControlLane {
-        tail: AtomicUsize::new(0),
+        tail: AtomicU64::new(0),
         tail_block: AtomicPtr::new(first_block),
         first_block: AtomicPtr::new(first_block),
         free_anchor: AtomicPtr::new(first_block),
         in_flight: AtomicUsize::new(0),
-        consumed: AtomicUsize::new(0),
+        consumed: AtomicU64::new(0),
         senders: AtomicUsize::new(1),
+        abandoned_mapped: Mutex::new(Vec::new()),
         core: core.clone(),
     });
     let usr = Arc::new(UserLane {
         ring,
-        tail: AtomicUsize::new(0),
-        head: AtomicUsize::new(0),
+        tail: AtomicU64::new(0),
+        head: AtomicU64::new(0),
         send_notify: Notify::new(),
         capacity_notify: Notify::new(),
         senders: AtomicUsize::new(1),
@@ -1991,5 +2345,350 @@ mod mailbox_admission_tests {
         loom::model(observe_closed_admission);
         #[cfg(not(loom))]
         observe_closed_admission();
+    }
+
+    #[cfg(loom)]
+    #[test]
+    fn send_retained_model_preclose_permit_empty_and_postclose_rejection() {
+        model(|| {
+            let (control, owner, mailbox, mut receiver) =
+                mailbox_channel::<(), Box<u32>>(Config::new(2));
+            let mut empty: Option<Box<u32>> = None;
+            assert_eq!(
+                mailbox.send_retained_blocking(&mut empty),
+                super::RetainedSend::Empty
+            );
+            assert!(empty.is_none());
+
+            mailbox.try_send(Box::new(1)).unwrap();
+            mailbox.try_send(Box::new(2)).unwrap();
+
+            let preclose_box = Box::new(3);
+            let preclose_addr = std::ptr::from_ref(preclose_box.as_ref()) as usize;
+            let preclose_ref = mailbox.clone();
+            let preclose_handle = thread::spawn(move || {
+                let mut slot = Some(preclose_box);
+                let outcome = preclose_ref.send_retained_blocking(&mut slot);
+                (outcome, slot)
+            });
+
+            owner.close_admission();
+            assert_eq!(
+                mailbox.send_retained_blocking(&mut empty),
+                super::RetainedSend::Empty
+            );
+
+            let postclose_box = Box::new(4);
+            let postclose_addr = std::ptr::from_ref(postclose_box.as_ref()) as usize;
+            let mut postclose_slot = Some(postclose_box);
+            assert_eq!(
+                mailbox.send_retained_blocking(&mut postclose_slot),
+                super::RetainedSend::Closed
+            );
+            let retained_postclose =
+                postclose_slot.expect("closed send_retained preserves original payload");
+            assert_eq!(
+                std::ptr::from_ref(retained_postclose.as_ref()) as usize,
+                postclose_addr
+            );
+
+            drop(control);
+            let mut delivered = Vec::new();
+            let mut marker_seen = false;
+            while let Some(event) = receiver.recv_blocking() {
+                match event {
+                    Received::User(item) => {
+                        assert!(!marker_seen, "user item delivered after UserLaneClosed");
+                        delivered.push((*item, std::ptr::from_ref(item.as_ref()) as usize));
+                    }
+                    Received::UserLaneClosed => marker_seen = true,
+                    Received::Control(()) => unreachable!("no control traffic"),
+                }
+            }
+            assert!(marker_seen);
+
+            let (outcome, remaining) = preclose_handle.join().unwrap();
+            match outcome {
+                super::RetainedSend::Admitted => {
+                    assert!(remaining.is_none());
+                    assert_eq!(delivered.len(), 3);
+                    assert_eq!(delivered[0].0, 1);
+                    assert_eq!(delivered[1].0, 2);
+                    assert_eq!(delivered[2], (3, preclose_addr));
+                }
+                super::RetainedSend::Closed => {
+                    let recovered = remaining.expect("closed send_retained retains original");
+                    assert_eq!(*recovered, 3);
+                    assert_eq!(
+                        std::ptr::from_ref(recovered.as_ref()) as usize,
+                        preclose_addr
+                    );
+                    assert_eq!(delivered.len(), 2);
+                    assert_eq!(delivered[0].0, 1);
+                    assert_eq!(delivered[1].0, 2);
+                }
+                super::RetainedSend::Empty => panic!("non-empty slot reported Empty"),
+            }
+        });
+    }
+
+    #[cfg(loom)]
+    #[test]
+    fn send_retained_model_parked_on_full_ring_recovers_original_on_drain() {
+        model(|| {
+            let (control, owner, mailbox, receiver) =
+                mailbox_channel::<(), Box<u32>>(Config::new(2));
+            let b1 = Box::new(1);
+            let a1 = std::ptr::from_ref(b1.as_ref()) as usize;
+            let b2 = Box::new(2);
+            let a2 = std::ptr::from_ref(b2.as_ref()) as usize;
+            mailbox.try_send(b1).unwrap();
+            mailbox.try_send(b2).unwrap();
+
+            let b3 = Box::new(3);
+            let a3 = std::ptr::from_ref(b3.as_ref()) as usize;
+            let parked_ref = mailbox.clone();
+            let parked = thread::spawn(move || {
+                let mut slot = Some(b3);
+                let outcome = parked_ref.send_retained_blocking(&mut slot);
+                (outcome, slot)
+            });
+
+            let drained = receiver.drain();
+            let (outcome, slot) = parked.join().unwrap();
+            owner.close_admission();
+            drop(control);
+
+            assert_eq!(outcome, super::RetainedSend::Closed);
+            let recovered = slot.expect("parked send_retained retains original on drain");
+            assert_eq!(
+                (*recovered, std::ptr::from_ref(recovered.as_ref()) as usize),
+                (3, a3)
+            );
+            let drained_pairs: Vec<(u32, usize)> = drained
+                .user
+                .iter()
+                .map(|b| (**b, std::ptr::from_ref(b.as_ref()) as usize))
+                .collect();
+            assert_eq!(drained_pairs, [(1, a1), (2, a2)]);
+        });
+    }
+
+    #[cfg(all(test, not(loom)))]
+    mod drain_cut_seam_tests {
+        use super::super::{
+            CBLOCK, CBLOCK_U64, Config, ControlClosed, RetainedSend, channel, mailbox_channel,
+            test_hooks,
+        };
+        use std::ptr;
+        use std::sync::mpsc;
+        use std::thread;
+
+        #[test]
+        fn user_drain_cut_collects_acknowledged_b_past_reserved_unpublished_a() {
+            let (control, owner, mailbox, receiver) =
+                mailbox_channel::<(), Box<u32>>(Config::new(4));
+            let seed = Box::new(10);
+            let seed_addr = ptr::from_ref(seed.as_ref()) as usize;
+            mailbox.try_send(seed).unwrap();
+
+            let (claimed_tx, claimed_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+
+            let mailbox_a = mailbox.clone();
+            let handle_a = thread::spawn(move || {
+                test_hooks::install_user_claim_hook(move |pos| {
+                    claimed_tx.send(pos).unwrap();
+                    resume_rx.recv().unwrap();
+                });
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let item_a = Box::new(20);
+                let addr_a = ptr::from_ref(item_a.as_ref()) as usize;
+                let mut slot_a = Some(item_a);
+                let outcome = runtime.block_on(mailbox_a.send_retained(&mut slot_a));
+                (outcome, slot_a, addr_a)
+            });
+
+            // Wait until Producer A has reserved ticket 1, paused before publishing.
+            assert_eq!(claimed_rx.recv().unwrap(), 1);
+
+            // Producer B reserves ticket 2 and acknowledges (`Admitted`) before `drain`.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let item_b = Box::new(30);
+            let addr_b = ptr::from_ref(item_b.as_ref()) as usize;
+            let mut slot_b = Some(item_b);
+            let outcome_b = runtime.block_on(mailbox.send_retained(&mut slot_b));
+            assert_eq!(outcome_b, RetainedSend::Admitted);
+            assert!(slot_b.is_none());
+
+            // Drain runs while Producer A is STILL paused at reserved ticket 1.
+            let drained = receiver.drain();
+            let drained_items: Vec<(u32, usize)> = drained
+                .user
+                .iter()
+                .map(|b| (**b, ptr::from_ref(b.as_ref()) as usize))
+                .collect();
+            assert_eq!(drained_items, [(10, seed_addr), (30, addr_b)]);
+            assert!(drained.control.is_empty());
+
+            // Release Producer A: it loses at the teardown cut and retains its exact Box.
+            resume_tx.send(()).unwrap();
+            let (outcome_a, slot_a, addr_a) = handle_a.join().unwrap();
+            assert_eq!(outcome_a, RetainedSend::Closed);
+            let recovered_a = slot_a.expect("losing send_retained retains original payload");
+            assert_eq!(*recovered_a, 20);
+            assert_eq!(ptr::from_ref(recovered_a.as_ref()) as usize, addr_a);
+
+            owner.close_admission();
+            drop(control);
+        }
+
+        #[test]
+        fn control_drain_cut_across_block_boundary_collects_acknowledged_b_and_returns_losing_a() {
+            // Case 1: A reserves the last slot of block 0 (`CBLOCK - 1`), B commits
+            // the first slot of block 1 (`CBLOCK`), then `drain` cuts across the boundary.
+            {
+                let (control, user, receiver) = channel::<Box<usize>, ()>(Config::new(2));
+                let mut expected_prefix = Vec::with_capacity(CBLOCK);
+                for i in 0..(CBLOCK - 1) {
+                    let b = Box::new(i);
+                    expected_prefix.push((i, ptr::from_ref(b.as_ref()) as usize));
+                    control.send(b).unwrap();
+                }
+
+                let (claimed_tx, claimed_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let ctl_a = control.clone();
+                let handle_a = thread::spawn(move || {
+                    test_hooks::install_control_claim_hook(move |pos| {
+                        claimed_tx.send(pos).unwrap();
+                        resume_rx.recv().unwrap();
+                    });
+                    let item_a = Box::new(10_001);
+                    let addr_a = ptr::from_ref(item_a.as_ref()) as usize;
+                    (ctl_a.send(item_a), addr_a)
+                });
+
+                assert_eq!(claimed_rx.recv().unwrap(), CBLOCK_U64 - 1);
+
+                let item_b = Box::new(10_002);
+                let addr_b = ptr::from_ref(item_b.as_ref()) as usize;
+                control.send(item_b).unwrap();
+                expected_prefix.push((10_002, addr_b));
+
+                let drained = receiver.drain();
+                let observed: Vec<(usize, usize)> = drained
+                    .control
+                    .iter()
+                    .map(|b| (**b, ptr::from_ref(b.as_ref()) as usize))
+                    .collect();
+                assert_eq!(observed, expected_prefix);
+
+                resume_tx.send(()).unwrap();
+                let (res_a, addr_a) = handle_a.join().unwrap();
+                let ControlClosed(recovered_a) =
+                    res_a.expect_err("unpublished A must lose at control teardown cut");
+                assert_eq!(*recovered_a, 10_001);
+                assert_eq!(ptr::from_ref(recovered_a.as_ref()) as usize, addr_a);
+                drop((control, user));
+            }
+
+            // Case 2: Block 0 is full (`0..CBLOCK`); A reserves `CBLOCK` (first slot of
+            // block 1) and pauses BEFORE linking block 1; B links block 1 and commits
+            // `CBLOCK + 1`; `drain` cuts and collects `0..CBLOCK` + B while A recovers its original.
+            {
+                let (control, user, receiver) = channel::<Box<usize>, ()>(Config::new(2));
+                let mut expected_prefix = Vec::with_capacity(CBLOCK + 1);
+                for i in 0..CBLOCK {
+                    let b = Box::new(i);
+                    expected_prefix.push((i, ptr::from_ref(b.as_ref()) as usize));
+                    control.send(b).unwrap();
+                }
+
+                let (claimed_tx, claimed_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let ctl_a = control.clone();
+                let handle_a = thread::spawn(move || {
+                    test_hooks::install_control_claim_hook(move |pos| {
+                        claimed_tx.send(pos).unwrap();
+                        resume_rx.recv().unwrap();
+                    });
+                    let item_a = Box::new(20_001);
+                    let addr_a = ptr::from_ref(item_a.as_ref()) as usize;
+                    (ctl_a.send(item_a), addr_a)
+                });
+
+                assert_eq!(claimed_rx.recv().unwrap(), CBLOCK_U64);
+
+                let item_b = Box::new(20_002);
+                let addr_b = ptr::from_ref(item_b.as_ref()) as usize;
+                control.send(item_b).unwrap();
+                expected_prefix.push((20_002, addr_b));
+
+                let drained = receiver.drain();
+                let observed: Vec<(usize, usize)> = drained
+                    .control
+                    .iter()
+                    .map(|b| (**b, ptr::from_ref(b.as_ref()) as usize))
+                    .collect();
+                assert_eq!(observed, expected_prefix);
+
+                resume_tx.send(()).unwrap();
+                let (res_a, addr_a) = handle_a.join().unwrap();
+                let ControlClosed(recovered_a) =
+                    res_a.expect_err("unpublished A at block head must lose at teardown cut");
+                assert_eq!(*recovered_a, 20_001);
+                assert_eq!(ptr::from_ref(recovered_a.as_ref()) as usize, addr_a);
+                drop((control, user));
+            }
+
+            // Case 3: Block 0 is full (`0..CBLOCK`); A reserves `CBLOCK` and pauses BEFORE
+            // linking block 1 (`block_0.next` is still null!), and `drain` runs with NO B.
+            // `drain` links block 1 itself to cancel slot `CBLOCK`, and A recovers its original.
+            {
+                let (control, user, receiver) = channel::<Box<usize>, ()>(Config::new(2));
+                let mut expected_prefix = Vec::with_capacity(CBLOCK);
+                for i in 0..CBLOCK {
+                    let b = Box::new(i);
+                    expected_prefix.push((i, ptr::from_ref(b.as_ref()) as usize));
+                    control.send(b).unwrap();
+                }
+
+                let (claimed_tx, claimed_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let ctl_a = control.clone();
+                let handle_a = thread::spawn(move || {
+                    test_hooks::install_control_claim_hook(move |pos| {
+                        claimed_tx.send(pos).unwrap();
+                        resume_rx.recv().unwrap();
+                    });
+                    let item_a = Box::new(30_001);
+                    let addr_a = ptr::from_ref(item_a.as_ref()) as usize;
+                    (ctl_a.send(item_a), addr_a)
+                });
+
+                assert_eq!(claimed_rx.recv().unwrap(), CBLOCK_U64);
+
+                let drained = receiver.drain();
+                let observed: Vec<(usize, usize)> = drained
+                    .control
+                    .iter()
+                    .map(|b| (**b, ptr::from_ref(b.as_ref()) as usize))
+                    .collect();
+                assert_eq!(observed, expected_prefix);
+
+                resume_tx.send(()).unwrap();
+                let (res_a, addr_a) = handle_a.join().unwrap();
+                let ControlClosed(recovered_a) =
+                    res_a.expect_err("unpublished A with unlinked block must lose at teardown cut");
+                assert_eq!(*recovered_a, 30_001);
+                assert_eq!(ptr::from_ref(recovered_a.as_ref()) as usize, addr_a);
+                drop((control, user));
+            }
+        }
     }
 }

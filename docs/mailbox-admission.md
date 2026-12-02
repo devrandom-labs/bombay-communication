@@ -1,5 +1,38 @@
 # Mailbox admission
 
+## Retained send and linearizable teardown cut
+
+`MailboxRef::send_retained(&mut Option<U>) -> RetainedSend::{Admitted, Closed, Empty}`
+reuses the counting pre-close admission permit and ring backpressure wakeup
+protocol without moving the caller's payload into the pending future:
+
+- An empty slot (`None`) returns `RetainedSend::Empty` immediately without
+  acquiring an admission permit.
+- Constructing the future takes no permit; the first poll with `Some(_)`
+  acquires one temporary `UserSender` permit and holds it across capacity waits.
+- Cancelling a pending future or losing to admission closure or consumer
+  teardown keeps the exact original allocation in the caller's slot and
+  releases any held permit on drop.
+- Accepted delivery takes the slot once at ring publication (`*item` becomes
+  `None`) prior to waking the consumer, so a post-commit consumer waker panic
+  cannot duplicate or recover an already published message.
+
+`Consumer::drain(self) -> Drained<C, U>` establishes an explicit linearizable
+teardown cut across both the 64-bit user and control ticket counters
+(`TAIL_CLOSED = 1u64 << 63`):
+
+- Ticket reservation is sealed atomically on both lanes; any already-reserved
+  unread slot up to the cut is resolved in place via compare-and-swap to either
+  published or cancelled before waiters are notified and before published items
+  are collected in lane FIFO order.
+- A `UserSender`, `UserAnchor`, `MailboxRef`, or direct `ControlSender::send`
+  that loses at the cut recovers and returns its exact original payload without
+  requiring extra polls by parked send callers.
+- `ControlSender::send_map` still rejects before invoking `map` when already
+  closed; if consumer teardown cuts the lane after `map` has already consumed
+  its one-way `Input`, the mapped `C` is retained by `ControlLane` until lane
+  drop rather than entering a completed `Drained` batch.
+
 ## Consumer publication wakeup — investigation
 
 PR15 at86653d8 failed the live advisory gate for locked Tokio1.53.1:
@@ -461,7 +494,10 @@ failed later send cannot reconstruct that report. All rejection-bearing values
 belong in `input`; captures of the conversion are outside this recovery promise.
 The conversion runs synchronously and may itself block or panic. No inverse
 ingress, new actor protocol, closure phase, allocation or queue policy is added.
-Ordinary direct sends delegate to the same operation with identity conversion.
+Direct `ControlSender::send` arbitrates against the consumer teardown cut
+directly and returns `ControlClosed(item)` when its slot loses at the cut,
+whereas `send_map` retains post-conversion items in `ControlLane` until lane
+drop because `Input` has already been consumed by `map`.
 
 The pre-edit law and bounded source scope were recorded in the owning
 Behavior developer-experience PRD before production changes. The focused
