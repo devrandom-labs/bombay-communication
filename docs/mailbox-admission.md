@@ -19,25 +19,32 @@ protocol without moving the caller's payload into the pending future:
   cannot duplicate or recover an already published message.
 
 `Consumer::drain(self) -> Drained<C, U>` (and `Consumer::drop`) establishes one
-shared linearizable teardown cut across both 64-bit ticket counters
-(`TAIL_CLOSED = 1u64 << 63`, `MAX_TICKETS = 1u64 << 62`, on `target_has_atomic = "64"`):
+shared linearizable teardown cut across both lanes. Their ticket counters are
+64-bit on every target (`TAIL_CLOSED = 1u64 << 63`, `MAX_TICKETS = 1u64 << 62`),
+using `portable-atomic`'s fallback where native 64-bit atomics are unavailable.
 
 - Under the cold `Core::teardown_cut` leaf gate, ticket reservation is sealed on
   both lanes and every already-reserved unread slot up to each cutoff is
   finalized in place via compare-and-swap to either published or cancelled
   before `consumer_gone` becomes observable to any caller and before waiters are
-  notified or published items are collected in lane FIFO order. Steady-state
-  sends and receives never touch `teardown_cut`; only cold `Closed` return paths
-  that observe a sealed tail or cancelled slot before `consumer_gone` is set
-  wait for the cut to finish, guaranteeing that no publication on either lane
-  can ever succeed after any caller observes consumer closure.
+  notified or published items are collected in lane FIFO order. Once any caller
+  observes consumer closure, publication on both lanes is closed.
 - A `UserSender`, `UserAnchor`, `MailboxRef`, or direct `ControlSender::send`
   that loses at the cut recovers and returns its exact original payload without
   requiring arbitrary future polls by parked send callers.
-- `ControlSender::send_map` still rejects before invoking `map` when already
-  closed; if consumer teardown cuts the lane after `map` has already consumed
-  its one-way `Input`, the mapped `C` is retained by `ControlLane` until lane
-  drop rather than entering a completed `Drained` batch.
+- `drain` returns every acknowledged, unread item from direct sends, including
+  `send`, `try_send`, and `send_retained`. See the
+  [`send_map` contract](#control-conversion-and-rejection-custody) for mapped sends.
+
+### Known limitations
+
+- A send that observes a sealed tail or cancelled slot before teardown publishes
+  consumer closure waits on the `teardown_cut` gate for the scan, which takes
+  O(unread backlog) time. Steady-state sends and receives never touch the gate.
+- A producer stalled between publication and releasing its in-flight
+  registration delays control-block reclamation. Retained blocks can grow until
+  it resumes. After drain or teardown, crossed blocks are freed when the last
+  control sender drops.
 
 ## Consumer publication wakeup — investigation
 
@@ -489,10 +496,10 @@ operation and returns the exact post-close payload.
 `ControlSender::send_map(input, map)` checks the existing consumer-disappearance
 condition before converting the input into the concrete control protocol.
 Closed admission returns `ControlClosed(input)` without calling the conversion.
-After admission, conversion precedes queue-slot allocation and follows the exact
-existing `send` publication and wakeup sequence. Closure during conversion keeps
-the existing accepted-tail contract; acceptance transfers custody to the queue
-and does not promise consumption. A conversion panic claims no queue slot.
+After admission, conversion precedes queue-slot allocation. If teardown cuts the
+lane while `map` runs or before the mapped signal can be published, `send_map`
+still returns `Ok(())`. The mapped value is excluded from `Drained` and is
+dropped with the control lane. A conversion panic claims no queue slot.
 
 This derived ownership law is required by Bombay's independent early-stop
 witness: forward-only event ingress consumes a move-only child report, so a
@@ -500,10 +507,8 @@ failed later send cannot reconstruct that report. All rejection-bearing values
 belong in `input`; captures of the conversion are outside this recovery promise.
 The conversion runs synchronously and may itself block or panic. No inverse
 ingress, new actor protocol, closure phase, allocation or queue policy is added.
-Direct `ControlSender::send` arbitrates against the consumer teardown cut
-directly and returns `ControlClosed(item)` when its slot loses at the cut,
-whereas `send_map` retains post-conversion items in `ControlLane` until lane
-drop because `Input` has already been consumed by `map`.
+Direct `ControlSender::send` returns `ControlClosed(item)` when its slot loses
+at the teardown cut.
 
 The pre-edit law and bounded source scope were recorded in the owning
 Behavior developer-experience PRD before production changes. The focused

@@ -35,10 +35,12 @@ use std::fmt;
 use std::mem::{MaybeUninit, replace};
 use std::task::Poll;
 
+#[cfg(all(not(loom), not(target_has_atomic = "64")))]
+use portable_atomic::AtomicU64;
+#[cfg(all(not(loom), target_has_atomic = "64"))]
+use std::sync::atomic::AtomicU64;
 #[cfg(not(loom))]
-use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 #[cfg(not(loom))]
 use std::sync::{Arc, Mutex, Weak};
 
@@ -256,12 +258,10 @@ pub enum RetainedSend {
     Empty,
 }
 
-#[cfg(not(target_has_atomic = "64"))]
-compile_error!("bombay-communication requires targets with 64-bit atomics");
-
 /// Top bit of a lane's 64-bit `tail` ticket counter, set atomically at consumer
-/// teardown to seal ticket reservation at the exact teardown cut on targets with
-/// 64-bit atomics.
+/// teardown to seal ticket reservation at the exact teardown cut. Ticket
+/// counters are 64-bit on every target, using `portable-atomic`'s fallback when
+/// native 64-bit atomics are unavailable.
 const TAIL_CLOSED: u64 = 1u64 << 63;
 
 /// Exclusive upper bound on live ticket allocation (`2^62`), leaving `2^62`
@@ -291,6 +291,7 @@ mod test_hooks {
         static USER_TAIL_LOAD_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
         static USER_CLAIM_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
         static CONTROL_CLAIM_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
+        static CONTROL_HINT_LOAD_HOOK: Cell<Option<TicketHook>> = const { Cell::new(None) };
     }
 
     pub(super) fn install_user_tail_load_hook(hook: impl FnOnce(u64) + 'static) {
@@ -303,6 +304,10 @@ mod test_hooks {
 
     pub(super) fn install_control_claim_hook(hook: impl FnOnce(u64) + 'static) {
         CONTROL_CLAIM_HOOK.with(|slot| slot.set(Some(Box::new(hook))));
+    }
+
+    pub(super) fn install_control_hint_load_hook(hook: impl FnOnce(u64) + 'static) {
+        CONTROL_HINT_LOAD_HOOK.with(|slot| slot.set(Some(Box::new(hook))));
     }
 
     #[inline]
@@ -322,6 +327,13 @@ mod test_hooks {
     #[inline]
     pub(super) fn on_control_ticket_claimed(pos: u64) {
         if let Some(hook) = CONTROL_CLAIM_HOOK.with(Cell::take) {
+            hook(pos);
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_control_hint_loaded(pos: u64) {
+        if let Some(hook) = CONTROL_HINT_LOAD_HOOK.with(Cell::take) {
             hook(pos);
         }
     }
@@ -755,6 +767,9 @@ impl<C> ControlLane<C> {
         let in_flight = InFlightGuard::enter(self);
         let want = pos / CBLOCK_U64;
         let mut b = self.tail_block.load(Ordering::SeqCst);
+        #[cfg(all(test, not(loom)))]
+        test_hooks::on_control_hint_loaded(pos);
+
         // SAFETY: `b` is live: `tail_block` never points behind the consumer's
         // reclaim frontier, and `in_flight >= 1` blocks new frees for the rest
         // of this push.
@@ -967,14 +982,13 @@ impl<C> ControlSender<C> {
 
     /// Map an owned input into a control signal after checking admission.
     ///
-    /// If `map` completes while the consumer is still open and wins before any
-    /// teardown cut, the mapped signal enters the queue in FIFO order just like
-    /// [`Self::send`]. If consumer teardown occurs during or immediately after
-    /// `map` (once the one-way `Input -> C` conversion has already consumed
-    /// `input`), closure does not turn that irreversible conversion into
-    /// rejection: custody of the mapped `C` transfers to the lane's unconsumed
-    /// tail to be dropped when [`ControlLane`] drops, rather than appearing in a
-    /// [`Consumer::drain`] that already cut the lane.
+    /// If the mapped signal is published before the teardown cut, it enters the
+    /// queue in FIFO order just like [`Self::send`]. If teardown cuts the lane
+    /// while `map` runs, or before the mapped signal can be published, this
+    /// method still returns `Ok(())`. The mapped value is excluded from
+    /// [`Drained`] and is dropped with the control lane. The guarantee that
+    /// [`Consumer::drain`] returns every acknowledged, unread item applies to
+    /// direct sends, including `send`, `try_send`, and `send_retained`.
     ///
     /// Mapping runs synchronously before a queue slot is claimed; its panic cannot
     /// leave an unpublished slot. The supplied mapping may itself block or panic.
@@ -1995,9 +2009,9 @@ impl<C, U> Consumer<C, U> {
     /// under `Core::teardown_cut`, ticket allocation on both lanes is sealed
     /// and every already-reserved unread slot up to each cutoff is atomically
     /// finalized to published or cancelled BEFORE `consumer_gone` becomes
-    /// observable to any caller. Every successful publication therefore happens
-    /// strictly before the cut (and is returned here in lane FIFO order), while
-    /// every losing [`UserSender`], [`UserAnchor`], [`MailboxRef`], or
+    /// observable to any caller. Every acknowledged, unread item from a direct
+    /// send is returned here in lane FIFO order. Every losing
+    /// [`UserSender`], [`UserAnchor`], [`MailboxRef`], or
     /// [`ControlSender::send`] returns its exact original input strictly after
     /// the cut without requiring arbitrary future polls (see
     /// [`ControlSender::send_map`] for the post-conversion mapping exception).
@@ -2163,18 +2177,25 @@ impl<C, U> Consumer<C, U> {
     }
 
     fn notify_teardown(&self) {
-        struct NotifyOnDrop<F: FnOnce()>(Option<F>);
-        impl<F: FnOnce()> Drop for NotifyOnDrop<F> {
-            fn drop(&mut self) {
-                if let Some(f) = self.0.take() {
-                    f();
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+        let notifications = [
+            catch_unwind(AssertUnwindSafe(|| self.usr.send_notify.notify_waiters())),
+            catch_unwind(AssertUnwindSafe(|| {
+                self.usr.capacity_notify.notify_waiters()
+            })),
+            catch_unwind(AssertUnwindSafe(|| self.core.notify.notify_one())),
+        ];
+        let mut panics = notifications.into_iter().filter_map(Result::err);
+        if let Some(first) = panics.next() {
+            for payload in panics {
+                // A secondary panic payload can itself panic on drop.
+                if let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    std::mem::forget(drop_panic);
                 }
             }
+            resume_unwind(first);
         }
-
-        let _wake_consumer = NotifyOnDrop(Some(|| self.core.notify.notify_one()));
-        let _wake_capacity = NotifyOnDrop(Some(|| self.usr.capacity_notify.notify_waiters()));
-        self.usr.send_notify.notify_waiters();
     }
 }
 
@@ -2870,6 +2891,74 @@ mod mailbox_admission_tests {
                 assert_eq!(*got, expected);
             }
             drop((control, user, receiver));
+        }
+
+        #[test]
+        fn control_reclaim_keeps_block_held_by_paused_producer() {
+            let (control, _user, mut receiver) = channel::<Box<usize>, ()>(Config::new(2));
+            let boundary = 8 * CBLOCK;
+            for i in 0..boundary {
+                control.send(Box::new(i)).unwrap();
+            }
+            let hint = control.lane.tail_block.load(Ordering::Acquire);
+            assert_eq!(unsafe { &*hint }.idx, 7);
+
+            // A holds the hint to block 7 while waiting to publish in block 8.
+            let (loaded_tx, loaded_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let paused_sender = control.clone();
+            let producer = thread::spawn(move || {
+                test_hooks::install_control_hint_load_hook(move |pos| {
+                    loaded_tx.send(pos).unwrap();
+                    resume_rx.recv().unwrap();
+                });
+                let item = Box::new(boundary);
+                let address = ptr::from_ref(item.as_ref()) as usize;
+                paused_sender.send(item).unwrap();
+                address
+            });
+            assert_eq!(loaded_rx.recv().unwrap(), 8 * CBLOCK_U64);
+
+            let last = 16 * CBLOCK;
+            for i in (boundary + 1)..=last {
+                control.send(Box::new(i)).unwrap();
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            for expected in 0..boundary {
+                assert_eq!(
+                    *runtime.block_on(receiver.recv_control()).unwrap(),
+                    expected
+                );
+            }
+            {
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut receiving = pin!(receiver.recv_control());
+                assert!(receiving.as_mut().poll(&mut cx).is_pending());
+            }
+            let frontier = receiver.ctl.first_block.load(Ordering::Acquire);
+            let free_anchor = receiver.ctl.free_anchor.load(Ordering::Acquire);
+            assert_eq!(unsafe { &*frontier }.idx, 8);
+            assert!(
+                unsafe { &*free_anchor }.idx <= 7,
+                "block 7 was freed while the producer still held its pointer"
+            );
+
+            resume_tx.send(()).unwrap();
+            let address = producer.join().unwrap();
+            let item = runtime.block_on(receiver.recv_control()).unwrap();
+            assert_eq!(*item, boundary);
+            assert_eq!(ptr::from_ref(item.as_ref()) as usize, address);
+            for expected in (boundary + 1)..=last {
+                assert_eq!(
+                    *runtime.block_on(receiver.recv_control()).unwrap(),
+                    expected
+                );
+            }
+            let free_anchor = receiver.ctl.free_anchor.load(Ordering::Acquire);
+            assert_eq!(unsafe { &*free_anchor }.idx, 16);
+            assert!(receiver.drain().control.is_empty());
         }
 
         #[test]

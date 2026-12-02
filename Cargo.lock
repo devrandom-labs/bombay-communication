@@ -67,6 +67,7 @@ dependencies = [
  "criterion",
  "loom",
  "parking_lot",
+ "portable-atomic",
  "proptest",
  "thiserror",
  "tokio",
@@ -555,6 +556,12 @@ checksum = "51bae2ac328883f7acdfea3d66a7c35751187f870bc81f94563733a154d7a670"
 dependencies = [
  "plotters-backend",
 ]
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "ppv-lite86"

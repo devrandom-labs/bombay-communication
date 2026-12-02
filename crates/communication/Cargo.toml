@@ -20,6 +20,9 @@ tokio = { workspace = true, features = ["sync"] }
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic.workspace = true
+
 [dev-dependencies]
 communication-testkit.workspace = true
 criterion.workspace = true
