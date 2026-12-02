@@ -24,6 +24,7 @@ criterion = { version = "0.8", features = ["async_tokio"] }
 flume = "0.12"
 loom = "0.7"
 parking_lot = "0.12"
+portable-atomic = { version = "1", features = ["fallback"] }
 proptest = "1.11"
 thiserror = "2.0"
 tokio = { version = "1.47", default-features = false }

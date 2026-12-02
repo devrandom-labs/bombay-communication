@@ -3,7 +3,9 @@
 //! concurrent tests. The allocator forwards to System without changing
 //! allocation or deallocation behavior.
 
-use communication::{Capacity, Config, Consumer, MailboxRef, Received, mailbox_channel};
+use communication::{
+    Capacity, Config, Consumer, MailboxRef, Received, RetainedSend, mailbox_channel,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
@@ -76,10 +78,26 @@ fn mailbox_delivery_and_rejection_allocate_nothing_after_construction() {
             mailbox.send(value).await.unwrap();
             let delivered = receiver.recv().await;
             assert_eq!(delivered, Some(Received::User(value)));
+            let mut empty = None;
+            assert_eq!(mailbox.send_retained(&mut empty).await, RetainedSend::Empty);
+            let mut retained = Some(value);
+            assert_eq!(
+                mailbox.send_retained(&mut retained).await,
+                RetainedSend::Admitted
+            );
+            assert!(retained.is_none());
+            let delivered = receiver.recv().await;
+            assert_eq!(delivered, Some(Received::User(value)));
         }
         owner.close_admission();
         let rejected = mailbox.send(4097).await.unwrap_err();
         assert_eq!(rejected.0, 4097);
+        let mut retained_rejected = Some(4098);
+        assert_eq!(
+            mailbox.send_retained(&mut retained_rejected).await,
+            RetainedSend::Closed
+        );
+        assert_eq!(retained_rejected, Some(4098));
         let after = ALLOCATIONS.load(Ordering::Relaxed);
         assert_eq!(after, before, "steady-state mailbox admission allocated");
         let terminal = receiver.recv().await;

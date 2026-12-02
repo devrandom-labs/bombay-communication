@@ -563,3 +563,311 @@ fn mailbox_close_racing_acquisition_preserves_exact_stream() {
         assert_eq!(replay, None);
     });
 }
+
+#[test]
+fn drain_cut_user_reserved_a_committed_b_conserves_originals() {
+    // Explores every interleaving of two user producers racing `Consumer::drain`,
+    // including Producer A reserving slot 0 and pausing unpublished while Producer B
+    // commits slot 1 (`Ok(())`) and `drain()` cuts the lane.
+    loom::model(|| {
+        let drops = loom::sync::Arc::new(loom::sync::atomic::AtomicUsize::new(0));
+        #[derive(Debug)]
+        struct Counted(u32, loom::sync::Arc<loom::sync::atomic::AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (ctl, usr, rx) = channel::<(), Box<Counted>>(Config::new(2));
+        drop(ctl);
+        let usr_a = usr.clone();
+        let usr_b = usr;
+
+        let box_a = Box::new(Counted(10, drops.clone()));
+        let addr_a = std::ptr::from_ref(box_a.as_ref()) as usize;
+        let box_b = Box::new(Counted(20, drops.clone()));
+        let addr_b = std::ptr::from_ref(box_b.as_ref()) as usize;
+
+        let p_a = loom::thread::spawn(move || usr_a.try_send(box_a));
+        let p_b = loom::thread::spawn(move || usr_b.try_send(box_b));
+        let drained = rx.drain();
+
+        let res_a = p_a.join().unwrap();
+        let res_b = p_b.join().unwrap();
+
+        let drained_pairs: Vec<(u32, usize)> = drained
+            .user
+            .iter()
+            .map(|b| (b.0, std::ptr::from_ref(b.as_ref()) as usize))
+            .collect();
+
+        match (&res_a, &res_b) {
+            (Ok(()), Ok(())) => {
+                assert_eq!(drained_pairs.len(), 2);
+                assert!(
+                    drained_pairs == [(10, addr_a), (20, addr_b)]
+                        || drained_pairs == [(20, addr_b), (10, addr_a)]
+                );
+            }
+            (Ok(()), Err(TrySendError::Closed(ret_b))) => {
+                assert_eq!(
+                    (ret_b.0, std::ptr::from_ref(ret_b.as_ref()) as usize),
+                    (20, addr_b)
+                );
+                assert_eq!(drained_pairs, [(10, addr_a)]);
+            }
+            (Err(TrySendError::Closed(ret_a)), Ok(())) => {
+                assert_eq!(
+                    (ret_a.0, std::ptr::from_ref(ret_a.as_ref()) as usize),
+                    (10, addr_a)
+                );
+                assert_eq!(drained_pairs, [(20, addr_b)]);
+            }
+            (Err(TrySendError::Closed(ret_a)), Err(TrySendError::Closed(ret_b))) => {
+                assert_eq!(
+                    (ret_a.0, std::ptr::from_ref(ret_a.as_ref()) as usize),
+                    (10, addr_a)
+                );
+                assert_eq!(
+                    (ret_b.0, std::ptr::from_ref(ret_b.as_ref()) as usize),
+                    (20, addr_b)
+                );
+                assert!(drained_pairs.is_empty());
+            }
+            other => panic!("2-slot ring with 2 sends must never report Full: {other:?}"),
+        }
+        drop((drained, res_a, res_b));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn drain_cut_control_across_block_boundary_conserves_originals() {
+    // Under `cfg(loom)`, `CBLOCK == 2`. Pre-enqueuing one item at ticket 0 puts
+    // the two racing producers on tickets 1 (end of block 0) and 2 (first slot
+    // of block 1, crossing the block boundary!), racing `Consumer::drain`.
+    loom::model(|| {
+        let drops = loom::sync::Arc::new(loom::sync::atomic::AtomicUsize::new(0));
+        #[derive(Debug)]
+        struct Counted(u32, loom::sync::Arc<loom::sync::atomic::AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (ctl, usr, rx) = channel::<Box<Counted>, ()>(Config::new(2));
+        drop(usr);
+        let seed = Box::new(Counted(1, drops.clone()));
+        let seed_addr = std::ptr::from_ref(seed.as_ref()) as usize;
+        ctl.send(seed).expect("consumer alive");
+
+        let ctl_a = ctl.clone();
+        let ctl_b = ctl;
+
+        let box_a = Box::new(Counted(10, drops.clone()));
+        let addr_a = std::ptr::from_ref(box_a.as_ref()) as usize;
+        let box_b = Box::new(Counted(20, drops.clone()));
+        let addr_b = std::ptr::from_ref(box_b.as_ref()) as usize;
+
+        let p_a = loom::thread::spawn(move || ctl_a.send(box_a));
+        let p_b = loom::thread::spawn(move || ctl_b.send(box_b));
+        let drained = rx.drain();
+
+        let res_a = p_a.join().unwrap();
+        let res_b = p_b.join().unwrap();
+
+        let drained_pairs: Vec<(u32, usize)> = drained
+            .control
+            .iter()
+            .map(|b| (b.0, std::ptr::from_ref(b.as_ref()) as usize))
+            .collect();
+
+        match (&res_a, &res_b) {
+            (Ok(()), Ok(())) => {
+                assert_eq!(drained_pairs.len(), 3);
+                assert_eq!(drained_pairs[0], (1, seed_addr));
+                assert!(
+                    drained_pairs[1..] == [(10, addr_a), (20, addr_b)]
+                        || drained_pairs[1..] == [(20, addr_b), (10, addr_a)]
+                );
+            }
+            (Ok(()), Err(communication::ControlClosed(ret_b))) => {
+                assert_eq!(
+                    (ret_b.0, std::ptr::from_ref(ret_b.as_ref()) as usize),
+                    (20, addr_b)
+                );
+                assert_eq!(drained_pairs, [(1, seed_addr), (10, addr_a)]);
+            }
+            (Err(communication::ControlClosed(ret_a)), Ok(())) => {
+                assert_eq!(
+                    (ret_a.0, std::ptr::from_ref(ret_a.as_ref()) as usize),
+                    (10, addr_a)
+                );
+                assert_eq!(drained_pairs, [(1, seed_addr), (20, addr_b)]);
+            }
+            (
+                Err(communication::ControlClosed(ret_a)),
+                Err(communication::ControlClosed(ret_b)),
+            ) => {
+                assert_eq!(
+                    (ret_a.0, std::ptr::from_ref(ret_a.as_ref()) as usize),
+                    (10, addr_a)
+                );
+                assert_eq!(
+                    (ret_b.0, std::ptr::from_ref(ret_b.as_ref()) as usize),
+                    (20, addr_b)
+                );
+                assert_eq!(drained_pairs, [(1, seed_addr)]);
+            }
+        }
+        drop((drained, res_a, res_b));
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn drop_cut_control_across_block_boundary_drops_every_payload_once() {
+    // Exercises the non-drain `drop(rx)` path (`cut_control_in_place` + `ControlLane::drop`)
+    // across a `CBLOCK == 2` block boundary with drop-counted payloads.
+    loom::model(|| {
+        let drops = loom::sync::Arc::new(loom::sync::atomic::AtomicUsize::new(0));
+        #[derive(Debug)]
+        struct Counted(u32, loom::sync::Arc<loom::sync::atomic::AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (ctl, usr, rx) = channel::<Box<Counted>, ()>(Config::new(2));
+        drop(usr);
+        ctl.send(Box::new(Counted(1, drops.clone())))
+            .expect("consumer alive");
+
+        let ctl_a = ctl.clone();
+        let ctl_b = ctl;
+        let box_a = Box::new(Counted(10, drops.clone()));
+        let addr_a = std::ptr::from_ref(box_a.as_ref()) as usize;
+        let box_b = Box::new(Counted(20, drops.clone()));
+        let addr_b = std::ptr::from_ref(box_b.as_ref()) as usize;
+
+        let p_a = loom::thread::spawn(move || ctl_a.send(box_a));
+        let p_b = loom::thread::spawn(move || ctl_b.send(box_b));
+        drop(rx);
+
+        if let Err(communication::ControlClosed(ret_a)) = p_a.join().unwrap() {
+            assert_eq!(
+                (ret_a.0, std::ptr::from_ref(ret_a.as_ref()) as usize),
+                (10, addr_a)
+            );
+        }
+        if let Err(communication::ControlClosed(ret_b)) = p_b.join().unwrap() {
+            assert_eq!(
+                (ret_b.0, std::ptr::from_ref(ret_b.as_ref()) as usize),
+                (20, addr_b)
+            );
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn drop_cut_user_reserved_a_committed_b_drops_every_payload_once() {
+    // Exercises the non-drain `drop(rx)` path (`cut_user_in_place` + `UserLane::drop`)
+    // on the user lane with drop-counted payloads.
+    loom::model(|| {
+        let drops = loom::sync::Arc::new(loom::sync::atomic::AtomicUsize::new(0));
+        #[derive(Debug)]
+        struct Counted(u32, loom::sync::Arc<loom::sync::atomic::AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (ctl, usr, rx) = channel::<(), Box<Counted>>(Config::new(2));
+        drop(ctl);
+        let usr_a = usr.clone();
+        let usr_b = usr;
+        let box_a = Box::new(Counted(10, drops.clone()));
+        let addr_a = std::ptr::from_ref(box_a.as_ref()) as usize;
+        let box_b = Box::new(Counted(20, drops.clone()));
+        let addr_b = std::ptr::from_ref(box_b.as_ref()) as usize;
+
+        let p_a = loom::thread::spawn(move || usr_a.try_send(box_a));
+        let p_b = loom::thread::spawn(move || usr_b.try_send(box_b));
+        drop(rx);
+
+        match p_a.join().unwrap() {
+            Ok(()) => {}
+            Err(TrySendError::Closed(ret_a)) => assert_eq!(
+                (ret_a.0, std::ptr::from_ref(ret_a.as_ref()) as usize),
+                (10, addr_a)
+            ),
+            Err(TrySendError::Full(_)) => panic!("2-slot ring with 2 sends reported Full"),
+        }
+        match p_b.join().unwrap() {
+            Ok(()) => {}
+            Err(TrySendError::Closed(ret_b)) => assert_eq!(
+                (ret_b.0, std::ptr::from_ref(ret_b.as_ref()) as usize),
+                (20, addr_b)
+            ),
+            Err(TrySendError::Full(_)) => panic!("2-slot ring with 2 sends reported Full"),
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn drain_cut_cross_lane_closed_observation_never_precedes_other_lane_publish() {
+    // Proves a single shared teardown cut across both lanes: once a control
+    // send observes `ControlClosed`, no subsequent user `try_send` can ever
+    // publish into `Drained.user` (and symmetrically for user -> control).
+    loom::model(|| {
+        let (ctl, usr, rx) = channel::<u32, u32>(Config::new(2));
+        let ctl_p = ctl.clone();
+        let usr_p = usr.clone();
+
+        let p1 = loom::thread::spawn(move || {
+            let c1 = ctl_p.send(1);
+            let u2 = if c1.is_err() {
+                let after = usr_p.try_send(2);
+                assert!(
+                    matches!(after, Err(TrySendError::Closed(2))),
+                    "user send succeeded after control already observed Closed: {after:?}"
+                );
+                after
+            } else {
+                Err(TrySendError::Closed(2))
+            };
+            (c1, u2)
+        });
+        let p2 = loom::thread::spawn(move || {
+            let u3 = usr.try_send(3);
+            if matches!(u3, Err(TrySendError::Closed(3))) {
+                assert!(
+                    matches!(ctl.send(4), Err(communication::ControlClosed(4))),
+                    "control send succeeded after user already observed Closed"
+                );
+            }
+            u3
+        });
+
+        let drained = rx.drain();
+        let (c1, _u2) = p1.join().unwrap();
+        let u3 = p2.join().unwrap();
+
+        match c1 {
+            Ok(()) => assert_eq!(drained.control, [1]),
+            Err(communication::ControlClosed(1)) => assert!(drained.control.is_empty()),
+            Err(other) => panic!("unexpected payload: {other:?}"),
+        }
+        match u3 {
+            Ok(()) => assert_eq!(drained.user, [3]),
+            Err(TrySendError::Closed(3)) => assert!(drained.user.is_empty()),
+            Err(other) => panic!("unexpected user error: {other:?}"),
+        }
+    });
+}

@@ -1,5 +1,5 @@
 use communication::{
-    Capacity, Config, MailboxRef, Received, TrySendError, UserClosed, mailbox_channel,
+    Capacity, Config, MailboxRef, Received, RetainedSend, TrySendError, UserClosed, mailbox_channel,
 };
 use std::cell::Cell;
 use std::future::Future;
@@ -1116,5 +1116,525 @@ mod capacity_notification {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tokio_capacity_task_wakes_after_consumer_disposal() {
         capacity_task(CapacityChange::ConsumerDisposal).await;
+    }
+}
+
+mod send_retained_custody {
+    use super::{
+        Capacity, CapacityWakes, Cell, Config, Context, DropCountedDelivery, Future, MoveOnly,
+        Poll, Received, RetainedSend, Wake, Waker, mailbox_channel, pin, ptr,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct PanickingConsumerWake(Arc<AtomicUsize>);
+
+    impl Wake for PanickingConsumerWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic!("consumer waker failed after ring publication");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_slot_is_refused_without_acquiring_admission_and_unpolled_future_takes_no_permit()
+    {
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+
+        // Fill the mailbox so any permit held by an empty or unpolled future would
+        // remain alive across a park and block `UserLaneClosed`.
+        mailbox.try_send(Box::new(MoveOnly(1))).unwrap();
+        mailbox.try_send(Box::new(MoveOnly(2))).unwrap();
+
+        let mut empty_open: Option<Box<MoveOnly>> = None;
+        let mut empty_fut = Box::pin(mailbox.send_retained(&mut empty_open));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            empty_fut.as_mut().poll(&mut noop_cx),
+            Poll::Ready(RetainedSend::Empty)
+        );
+        drop(empty_fut);
+        assert!(empty_open.is_none());
+
+        // Construct a non-empty `send_retained` future BEFORE closing admission,
+        // without polling it yet: construction must not acquire a pre-close permit.
+        let unpolled_box = Box::new(MoveOnly(3));
+        let unpolled_addr = ptr::from_ref(unpolled_box.as_ref());
+        let mut unpolled_slot = Some(unpolled_box);
+        let unpolled_fut = mailbox.send_retained(&mut unpolled_slot);
+
+        owner.close_admission();
+
+        // Empty slot after close still returns `Empty` without touching admission.
+        let mut empty_closed: Option<Box<MoveOnly>> = None;
+        assert_eq!(
+            mailbox.send_retained(&mut empty_closed).await,
+            RetainedSend::Empty
+        );
+        assert!(empty_closed.is_none());
+
+        // Drain the two pre-close messages; because neither the empty call nor the
+        // unpolled future acquired a permit, `UserLaneClosed` fires immediately!
+        assert_eq!(
+            receiver.recv().await,
+            Some(Received::User(Box::new(MoveOnly(1))))
+        );
+        assert_eq!(
+            receiver.recv().await,
+            Some(Received::User(Box::new(MoveOnly(2))))
+        );
+        assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
+
+        // Polling the pre-constructed future now sees closed admission and keeps the original Box.
+        assert_eq!(unpolled_fut.await, RetainedSend::Closed);
+        let retained = unpolled_slot.expect("unpolled closed send_retained keeps original");
+        assert_eq!(retained.0, 3);
+        assert_eq!(ptr::from_ref(retained.as_ref()), unpolled_addr);
+
+        drop(control);
+        assert_eq!(receiver.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn preclose_permit_completes_on_capacity_wakeup_while_postclose_retains_original() {
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+        let b1 = Box::new(MoveOnly(10));
+        let b2 = Box::new(MoveOnly(20));
+        let a1 = ptr::from_ref(b1.as_ref());
+        let a2 = ptr::from_ref(b2.as_ref());
+        mailbox.try_send(b1).unwrap();
+        mailbox.try_send(b2).unwrap();
+
+        let preclose_box = Box::new(MoveOnly(30));
+        let preclose_addr = ptr::from_ref(preclose_box.as_ref());
+        let mut preclose_slot = Some(preclose_box);
+        let sender_wakes = Arc::new(CapacityWakes::default());
+        let sender_waker = Waker::from(sender_wakes.clone());
+        let mut sender_cx = Context::from_waker(&sender_waker);
+
+        let mut preclose_fut = Box::pin(mailbox.send_retained(&mut preclose_slot));
+        assert_eq!(preclose_fut.as_mut().poll(&mut sender_cx), Poll::Pending);
+
+        // Close admission while `preclose_fut` holds its counting permit across the wait.
+        owner.close_admission();
+
+        // A post-close `send_retained` is rejected immediately and keeps its exact Box.
+        let postclose_box = Box::new(MoveOnly(40));
+        let postclose_addr = ptr::from_ref(postclose_box.as_ref());
+        let mut postclose_slot = Some(postclose_box);
+        assert_eq!(
+            mailbox.send_retained(&mut postclose_slot).await,
+            RetainedSend::Closed
+        );
+        let retained_postclose = postclose_slot.expect("postclose retains exact allocation");
+        assert_eq!(retained_postclose.0, 40);
+        assert_eq!(ptr::from_ref(retained_postclose.as_ref()), postclose_addr);
+
+        // Pop both queued messages so the consumer wakes the parked pre-close sender
+        // (capacity wakeup via stride-0 pop at head 0).
+        let Some(Received::User(got1)) = receiver.recv().await else {
+            panic!("expected first user item");
+        };
+        assert_eq!(ptr::from_ref(got1.as_ref()), a1);
+        assert!(
+            sender_wakes.0.load(Ordering::Relaxed) > 0,
+            "pop at head 0 must wake the parked send_retained future"
+        );
+
+        assert_eq!(
+            preclose_fut.as_mut().poll(&mut sender_cx),
+            Poll::Ready(RetainedSend::Admitted)
+        );
+        drop(preclose_fut);
+        assert!(
+            preclose_slot.is_none(),
+            "admitted send_retained takes the slot once"
+        );
+
+        let Some(Received::User(got2)) = receiver.recv().await else {
+            panic!("expected second user item");
+        };
+        assert_eq!(ptr::from_ref(got2.as_ref()), a2);
+
+        let Some(Received::User(got3)) = receiver.recv().await else {
+            panic!("pre-close send_retained must deliver before UserLaneClosed");
+        };
+        assert_eq!(got3.0, 30);
+        assert_eq!(ptr::from_ref(got3.as_ref()), preclose_addr);
+
+        assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
+        drop(control);
+        assert_eq!(receiver.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_send_retained_preserves_exact_allocation_and_releases_permit() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        for message_id in [51, 52] {
+            mailbox
+                .try_send(Box::new(DropCountedDelivery {
+                    message_id,
+                    drops: drops.clone(),
+                }))
+                .unwrap();
+        }
+
+        let candidate = Box::new(DropCountedDelivery {
+            message_id: 53,
+            drops: drops.clone(),
+        });
+        let candidate_addr = ptr::from_ref(candidate.as_ref());
+        let mut slot = Some(candidate);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Park once, close admission so `pending` owns the ONLY remaining permit,
+        // then drop `pending` to prove both exact allocation retention and permit release.
+        {
+            let mut pending = pin!(mailbox.send_retained(&mut slot));
+            assert_eq!(pending.as_mut().poll(&mut cx), Poll::Pending);
+            owner.close_admission();
+        }
+
+        // Exact same allocation remains in `slot`, with zero drops!
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        let retained = slot
+            .as_ref()
+            .expect("cancelled send_retained keeps payload");
+        assert_eq!(retained.message_id, 53);
+        assert_eq!(ptr::from_ref(retained.as_ref()), candidate_addr);
+
+        // Because dropping `pending` released its temporary sender permit, draining
+        // the two queued items immediately yields `UserLaneClosed` without hanging!
+        let Some(Received::User(d1)) = receiver.recv().await else {
+            panic!("expected 51");
+        };
+        let Some(Received::User(d2)) = receiver.recv().await else {
+            panic!("expected 52");
+        };
+        assert_eq!([d1.message_id, d2.message_id], [51, 52]);
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Received::UserLaneClosed)
+        ));
+
+        drop((d1, d2));
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        drop(slot);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        drop(control);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_commit_consumer_waker_panic_takes_once_without_double_publication() {
+        #[derive(Debug)]
+        struct Tracked {
+            id: u32,
+            dropped: Arc<Mutex<Vec<u32>>>,
+        }
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.dropped.lock().unwrap().push(self.id);
+            }
+        }
+
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Box<Tracked>>(Config::new(2));
+
+        // Park `receiver.recv()` with a waker that panics when notified after ring publication.
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let panicking_waker = Waker::from(Arc::new(PanickingConsumerWake(wake_calls.clone())));
+        let mut recv_cx = Context::from_waker(&panicking_waker);
+        {
+            let mut receiving = pin!(receiver.recv());
+            assert!(receiving.as_mut().poll(&mut recv_cx).is_pending());
+            // Keep the registration armed in `Notify`? Note: dropping `Notified`
+            // unregisters it, so keep `receiving` alive across the send!
+            let original = Box::new(Tracked {
+                id: 77,
+                dropped: dropped.clone(),
+            });
+            let original_addr = ptr::from_ref(original.as_ref());
+            let mut slot = Some(original);
+            let mut send_cx = Context::from_waker(Waker::noop());
+
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                let mut send_fut = pin!(mailbox.send_retained(&mut slot));
+                send_fut.as_mut().poll(&mut send_cx)
+            }));
+            assert!(unwind.is_err(), "consumer waker panic must unwind poll");
+            assert_eq!(wake_calls.load(Ordering::Relaxed), 1);
+
+            // Payload was taken ONCE at ring publication prior to waking the consumer.
+            assert!(
+                slot.is_none(),
+                "slot must be None after ring commit even if post-commit waker panics"
+            );
+            assert!(dropped.lock().unwrap().is_empty());
+
+            // Retrying `send_retained` with the same `slot` refuses `Empty` with zero republication.
+            let mut retry_fut = pin!(mailbox.send_retained(&mut slot));
+            assert_eq!(
+                retry_fut.as_mut().poll(&mut send_cx),
+                Poll::Ready(RetainedSend::Empty)
+            );
+
+            // Complete the already-pinned `receiving` poll with a non-panicking waker:
+            // the single committed original arrives once!
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(Some(Received::User(delivered))) =
+                receiving.as_mut().poll(&mut noop_cx)
+            else {
+                panic!("committed item must be delivered once");
+            };
+            assert_eq!(delivered.id, 77);
+            assert_eq!(ptr::from_ref(delivered.as_ref()), original_addr);
+            drop(delivered);
+        }
+
+        owner.close_admission();
+        drop(control);
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Received::UserLaneClosed)
+        ));
+        assert!(receiver.recv().await.is_none());
+        assert_eq!(dropped.lock().unwrap().as_slice(), &[77]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_retained_future_is_send_for_non_sync_payload() {
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Cell<u32>>(Config::new(2));
+        let spawned = tokio::spawn({
+            let mailbox = mailbox.clone();
+            async move {
+                let mut slot = Some(Cell::new(91));
+                let out = mailbox.send_retained(&mut slot).await;
+                (out, slot.is_none())
+            }
+        });
+        let (outcome, emptied) = spawned.await.unwrap();
+        assert_eq!(outcome, RetainedSend::Admitted);
+        assert!(emptied);
+        owner.close_admission();
+        drop(control);
+        let Some(Received::User(cell)) = receiver.recv().await else {
+            panic!("expected non-Sync user payload");
+        };
+        assert_eq!(cell.into_inner(), 91);
+        assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
+        assert_eq!(receiver.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_send_retained_under_panicking_consumer_waker_still_retires_permit()
+    {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (control, owner, mailbox, mut receiver) =
+            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        for message_id in [141, 142] {
+            mailbox
+                .try_send(Box::new(DropCountedDelivery {
+                    message_id,
+                    drops: drops.clone(),
+                }))
+                .unwrap();
+        }
+
+        let candidate = Box::new(DropCountedDelivery {
+            message_id: 143,
+            drops: drops.clone(),
+        });
+        let candidate_addr = ptr::from_ref(candidate.as_ref());
+        let mut slot = Some(candidate);
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        let mut pending = Box::pin(mailbox.send_retained(&mut slot));
+        assert_eq!(pending.as_mut().poll(&mut noop_cx), Poll::Pending);
+        owner.close_admission();
+
+        // Drain the two queued items so `pending` holds the sole remaining permit
+        // on an empty ring.
+        assert!(matches!(receiver.recv().await, Some(Received::User(_))));
+        assert!(matches!(receiver.recv().await, Some(Received::User(_))));
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let panicking_waker = Waker::from(Arc::new(PanickingConsumerWake(wake_calls.clone())));
+        let mut recv_cx = Context::from_waker(&panicking_waker);
+        {
+            let mut parked_recv = pin!(receiver.recv());
+            assert!(parked_recv.as_mut().poll(&mut recv_cx).is_pending());
+
+            // Dropping `pending` retires the last permit FIRST and then wakes the
+            // panicking consumer waker: unwinding must neither lose the retained
+            // Box nor strand the permit count above zero.
+            let unwind = catch_unwind(AssertUnwindSafe(|| drop(pending)));
+            assert!(unwind.is_err());
+            assert_eq!(wake_calls.load(Ordering::Relaxed), 1);
+
+            let Poll::Ready(Some(Received::UserLaneClosed)) =
+                parked_recv.as_mut().poll(&mut noop_cx)
+            else {
+                panic!("permit must be retired before consumer waker unwind");
+            };
+        }
+
+        let retained = slot.expect("cancelled send_retained retains original Box");
+        assert_eq!(retained.message_id, 143);
+        assert_eq!(ptr::from_ref(retained.as_ref()), candidate_addr);
+        drop(retained);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        drop(control);
+        assert!(receiver.recv().await.is_none());
+    }
+
+    struct PanickingTeardownWake(Arc<AtomicUsize>, &'static str);
+
+    impl Wake for PanickingTeardownWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::panic::panic_any(self.1);
+        }
+    }
+
+    #[test]
+    fn teardown_capacity_waker_panic_still_wakes_parked_send_retained() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (control, owner, mailbox, receiver) =
+            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        for message_id in [151, 152] {
+            mailbox
+                .try_send(Box::new(DropCountedDelivery {
+                    message_id,
+                    drops: drops.clone(),
+                }))
+                .unwrap();
+        }
+
+        let cap_panic_calls = Arc::new(AtomicUsize::new(0));
+        let cap_waker = Waker::from(Arc::new(PanickingTeardownWake(
+            cap_panic_calls.clone(),
+            "capacity waker panicked during teardown",
+        )));
+        let mut cap_cx = Context::from_waker(&cap_waker);
+        let mut parked_cap = Box::pin(mailbox.wait_for_capacity());
+        assert!(parked_cap.as_mut().poll(&mut cap_cx).is_pending());
+
+        let send_wakes = Arc::new(CapacityWakes::default());
+        let send_waker = Waker::from(send_wakes.clone());
+        let mut send_cx = Context::from_waker(&send_waker);
+        let candidate = Box::new(DropCountedDelivery {
+            message_id: 153,
+            drops: drops.clone(),
+        });
+        let candidate_addr = ptr::from_ref(candidate.as_ref());
+        let mut slot = Some(candidate);
+        {
+            let mut parked_send = pin!(mailbox.send_retained(&mut slot));
+            assert_eq!(parked_send.as_mut().poll(&mut send_cx), Poll::Pending);
+
+            let unwind = catch_unwind(AssertUnwindSafe(|| receiver.drain()));
+            assert!(unwind.is_err());
+            assert_eq!(cap_panic_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                send_wakes.0.load(Ordering::Relaxed),
+                1,
+                "parked send_retained must still be woken when a capacity waker panics"
+            );
+            assert_eq!(
+                parked_send.as_mut().poll(&mut send_cx),
+                Poll::Ready(RetainedSend::Closed)
+            );
+        }
+
+        drop(parked_cap);
+        let retained = slot.expect("closed send_retained retains original Box");
+        assert_eq!(retained.message_id, 153);
+        assert_eq!(ptr::from_ref(retained.as_ref()), candidate_addr);
+        drop(retained);
+        owner.close_admission();
+        drop((control, mailbox));
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn teardown_with_two_panicking_wakers_propagates_first_and_preserves_custody() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (_control, owner, mailbox, receiver) =
+            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        for message_id in [161, 162] {
+            mailbox
+                .try_send(Box::new(DropCountedDelivery {
+                    message_id,
+                    drops: drops.clone(),
+                }))
+                .unwrap();
+        }
+
+        let send_panic_calls = Arc::new(AtomicUsize::new(0));
+        let cap_panic_calls = Arc::new(AtomicUsize::new(0));
+        let send_waker = Waker::from(Arc::new(PanickingTeardownWake(
+            send_panic_calls.clone(),
+            "sender waker",
+        )));
+        let cap_waker = Waker::from(Arc::new(PanickingTeardownWake(
+            cap_panic_calls.clone(),
+            "capacity waker",
+        )));
+        let mut parked_cap = Box::pin(mailbox.wait_for_capacity());
+        assert!(
+            parked_cap
+                .as_mut()
+                .poll(&mut Context::from_waker(&cap_waker))
+                .is_pending()
+        );
+
+        let candidate = Box::new(DropCountedDelivery {
+            message_id: 163,
+            drops: drops.clone(),
+        });
+        let candidate_addr = ptr::from_ref(candidate.as_ref());
+        let mut slot = Some(candidate);
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        {
+            let mut parked_send = pin!(mailbox.send_retained(&mut slot));
+            assert!(
+                parked_send
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&send_waker))
+                    .is_pending()
+            );
+
+            let payload = catch_unwind(AssertUnwindSafe(|| drop(receiver)))
+                .expect_err("teardown must propagate the first waker panic");
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"sender waker"));
+            assert_eq!(send_panic_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(cap_panic_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                parked_send.as_mut().poll(&mut noop_cx),
+                Poll::Ready(RetainedSend::Closed)
+            );
+            assert_eq!(
+                parked_cap.as_mut().poll(&mut noop_cx),
+                Poll::Ready(Capacity::Closed)
+            );
+        }
+        drop(parked_cap);
+        let retained = slot.expect("closed send_retained retains original Box");
+        assert_eq!(retained.message_id, 163);
+        assert_eq!(ptr::from_ref(retained.as_ref()), candidate_addr);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        owner.close_admission();
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        drop(retained);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
 }

@@ -28,7 +28,10 @@
 //! are model-checked exhaustively in `loom.rs`; ownership, drop counts, and
 //! reclamation are additionally interpreted under Miri.
 
-use communication::{Config, Received, TrySendError, UserClosed, channel};
+use communication::{
+    Config, ControlClosed, Received, RetainedSend, TrySendError, UserClosed, channel,
+    mailbox_channel,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -444,4 +447,375 @@ async fn drain_with_blocked_producer_preserves_ordering_and_releases_payload() {
 
     assert_eq!(drops.total.load(Ordering::SeqCst), 4);
     assert_eq!(drops.live.load(Ordering::SeqCst), 0);
+}
+
+/// Parked sends (`UserSender::send`, `MailboxRef::send`, `MailboxRef::send_retained`)
+/// retain/return their exact original allocations when `Consumer::drain` cuts the
+/// channel, requiring NO arbitrary future polls by send callers:
+/// - `drain()` completes immediately without polling any parked send future;
+/// - dropping an unpolled-after-drain `send_retained` future leaves its original
+///   `Box<Probe>` intact in the caller's slot and releases its held permit;
+/// - polling a woken send future ONCE resolves immediately to `Closed` with its
+///   exact original `Box<Probe>`.
+#[test]
+fn parked_sends_and_retained_sends_recover_inputs_without_arbitrary_polls_on_drain() {
+    use std::collections::BTreeSet;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::ptr;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[derive(Default)]
+    struct WakeCounter(AtomicUsize);
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let drops = Arc::new(Drops::default());
+    let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(2));
+
+    let u1 = Box::new(Probe::new(1, &drops));
+    let u2 = Box::new(Probe::new(2, &drops));
+    let u1_addr = ptr::from_ref(u1.as_ref()) as usize;
+    let u2_addr = ptr::from_ref(u2.as_ref()) as usize;
+    mailbox.try_send(u1).expect("slot 0");
+    mailbox.try_send(u2).expect("slot 1");
+
+    let c1 = Box::new(Probe::new(101, &drops));
+    let c1_addr = ptr::from_ref(c1.as_ref()) as usize;
+    ctl.send(c1).expect("control open");
+
+    let w_owned = Arc::new(WakeCounter::default());
+    let w_retained_polled = Arc::new(WakeCounter::default());
+    let w_retained_dropped = Arc::new(WakeCounter::default());
+    let waker_owned = Waker::from(w_owned.clone());
+    let waker_polled = Waker::from(w_retained_polled.clone());
+    let waker_dropped = Waker::from(w_retained_dropped.clone());
+    let mut cx_owned = Context::from_waker(&waker_owned);
+    let mut cx_polled = Context::from_waker(&waker_polled);
+    let mut cx_dropped = Context::from_waker(&waker_dropped);
+
+    let p_owned = Box::new(Probe::new(3, &drops));
+    let p_owned_addr = ptr::from_ref(p_owned.as_ref()) as usize;
+    let mut fut_owned = Box::pin(mailbox.send(p_owned));
+    assert!(fut_owned.as_mut().poll(&mut cx_owned).is_pending());
+
+    let p_polled = Box::new(Probe::new(4, &drops));
+    let p_polled_addr = ptr::from_ref(p_polled.as_ref()) as usize;
+    let mut slot_polled = Some(p_polled);
+
+    let p_dropped = Box::new(Probe::new(5, &drops));
+    let p_dropped_addr = ptr::from_ref(p_dropped.as_ref()) as usize;
+    let mut slot_dropped = Some(p_dropped);
+
+    {
+        let mut fut_polled = pin!(mailbox.send_retained(&mut slot_polled));
+        let mut fut_dropped = pin!(mailbox.send_retained(&mut slot_dropped));
+        assert!(fut_polled.as_mut().poll(&mut cx_polled).is_pending());
+        assert!(fut_dropped.as_mut().poll(&mut cx_dropped).is_pending());
+
+        // Drain synchronously with ZERO polls of any send future!
+        let drained = rx.drain();
+        assert_eq!(
+            drained
+                .control
+                .iter()
+                .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
+                .collect::<Vec<_>>(),
+            [(101, c1_addr)]
+        );
+        assert_eq!(
+            drained
+                .user
+                .iter()
+                .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
+                .collect::<Vec<_>>(),
+            [(1, u1_addr), (2, u2_addr)]
+        );
+
+        // Every parked send future was woken by teardown.
+        assert_eq!(w_owned.0.load(Ordering::Relaxed), 1);
+        assert_eq!(w_retained_polled.0.load(Ordering::Relaxed), 1);
+        assert_eq!(w_retained_dropped.0.load(Ordering::Relaxed), 1);
+
+        // `fut_polled` resolves on a SINGLE poll (`RetainedSend::Closed`), while
+        // `fut_dropped` is dropped at scope exit WITHOUT ever being polled again!
+        assert_eq!(
+            fut_polled.as_mut().poll(&mut cx_polled),
+            Poll::Ready(RetainedSend::Closed)
+        );
+        drop(drained);
+    }
+
+    // `fut_owned` also resolves on a SINGLE poll with its exact Box<Probe>.
+    let Poll::Ready(Err(UserClosed(ret_owned))) = fut_owned.as_mut().poll(&mut cx_owned) else {
+        panic!("woken owned send must resolve Closed on its very first poll after drain");
+    };
+    drop(fut_owned);
+    assert_eq!(
+        (ret_owned.id, ptr::from_ref(ret_owned.as_ref()) as usize),
+        (3, p_owned_addr)
+    );
+
+    let ret_polled = slot_polled.expect("polled send_retained retains exact original");
+    assert_eq!(
+        (ret_polled.id, ptr::from_ref(ret_polled.as_ref()) as usize),
+        (4, p_polled_addr)
+    );
+
+    let ret_dropped = slot_dropped.expect("dropped send_retained retains exact original");
+    assert_eq!(
+        (ret_dropped.id, ptr::from_ref(ret_dropped.as_ref()) as usize),
+        (5, p_dropped_addr)
+    );
+
+    let recovered_ids: BTreeSet<u64> = [ret_owned.id, ret_polled.id, ret_dropped.id]
+        .into_iter()
+        .collect();
+    assert_eq!(recovered_ids, BTreeSet::from([3, 4, 5]));
+
+    owner.close_admission();
+    drop((ret_owned, ret_polled, ret_dropped, ctl, mailbox));
+    assert_eq!(drops.total.load(Ordering::SeqCst), 6);
+    assert_eq!(drops.live.load(Ordering::SeqCst), 0);
+}
+
+/// Multi-threaded race test across the publication path on BOTH user and control
+/// lanes (spanning multiple 64-slot control blocks per round): every message is
+/// conserved with its exact allocation either in `Drained` (in per-producer FIFO
+/// order, iff acknowledged) or returned to its sender as `Closed` (iff rejected).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_across_blocks() {
+    use std::collections::BTreeMap;
+    use std::ptr;
+
+    // Deterministic phase: prove both accepted (spanning >1 64-slot control block)
+    // and rejected outcomes with exact pointer identity and drop conservation
+    // without relying on OS thread scheduling.
+    {
+        let drops = Arc::new(Drops::default());
+        let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(4));
+        let mut expected_ctl = Vec::with_capacity(96);
+        for seq in 0..96u64 {
+            let b = Box::new(Probe::new(50_000 + seq, &drops));
+            expected_ctl.push((50_000 + seq, ptr::from_ref(b.as_ref()) as usize));
+            ctl.send(b).expect("control open before drain");
+        }
+        let mut expected_usr = Vec::with_capacity(4);
+        for seq in 0..4u64 {
+            let b = Box::new(Probe::new(60_000 + seq, &drops));
+            let addr = ptr::from_ref(b.as_ref()) as usize;
+            let mut slot = Some(b);
+            assert_eq!(
+                mailbox.send_retained(&mut slot).await,
+                RetainedSend::Admitted
+            );
+            assert!(slot.is_none());
+            expected_usr.push((60_000 + seq, addr));
+        }
+
+        let drained = rx.drain();
+
+        let post_ctl = Box::new(Probe::new(70_001, &drops));
+        let post_ctl_addr = ptr::from_ref(post_ctl.as_ref()) as usize;
+        let Err(ControlClosed(ret_ctl)) = ctl.send(post_ctl) else {
+            panic!("post-drain control send must return ControlClosed");
+        };
+        assert_eq!(
+            (ret_ctl.id, ptr::from_ref(ret_ctl.as_ref()) as usize),
+            (70_001, post_ctl_addr)
+        );
+
+        let post_usr = Box::new(Probe::new(70_002, &drops));
+        let post_usr_addr = ptr::from_ref(post_usr.as_ref()) as usize;
+        let mut post_usr_slot = Some(post_usr);
+        assert_eq!(
+            mailbox.send_retained(&mut post_usr_slot).await,
+            RetainedSend::Closed
+        );
+        let ret_usr = post_usr_slot.expect("post-drain send_retained retains payload");
+        assert_eq!(
+            (ret_usr.id, ptr::from_ref(ret_usr.as_ref()) as usize),
+            (70_002, post_usr_addr)
+        );
+
+        assert_eq!(
+            drained
+                .control
+                .iter()
+                .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
+                .collect::<Vec<_>>(),
+            expected_ctl
+        );
+        assert_eq!(
+            drained
+                .user
+                .iter()
+                .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
+                .collect::<Vec<_>>(),
+            expected_usr
+        );
+        owner.close_admission();
+        drop((ret_ctl, ret_usr, drained, ctl, mailbox));
+        assert_eq!(drops.total.load(Ordering::SeqCst), 96 + 4 + 2);
+        assert_eq!(drops.live.load(Ordering::SeqCst), 0);
+    }
+
+    for round in 0..120usize {
+        let drops = Arc::new(Drops::default());
+        let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(8));
+        let barrier = Arc::new(Barrier::new(5));
+
+        // Two control producers sending 96 items each (192 total -> crosses multiple 64-slot blocks).
+        let mut ctl_tasks = Vec::new();
+        for p in 0..2u64 {
+            let ctl = ctl.clone();
+            let barrier = barrier.clone();
+            let drops = drops.clone();
+            ctl_tasks.push(tokio::spawn(async move {
+                let mut expected_addrs = BTreeMap::new();
+                let mut items = Vec::with_capacity(96);
+                for seq in 0..96u64 {
+                    let id = 10_000 + p * 1_000 + seq;
+                    let b = Box::new(Probe::new(id, &drops));
+                    expected_addrs.insert(id, ptr::from_ref(b.as_ref()) as usize);
+                    items.push((id, b));
+                }
+                barrier.wait().await;
+                let mut accepted = Vec::new();
+                let mut rejected = Vec::new();
+                for (id, b) in items {
+                    match ctl.send(b) {
+                        Ok(()) => accepted.push(id),
+                        Err(ControlClosed(ret)) => {
+                            assert_eq!(ret.id, id);
+                            assert_eq!(ptr::from_ref(ret.as_ref()) as usize, expected_addrs[&id]);
+                            rejected.push(id);
+                        }
+                    }
+                }
+                (expected_addrs, accepted, rejected)
+            }));
+        }
+
+        // Two user producers using `send_retained` (16 items each across capacity 8).
+        let mut usr_tasks = Vec::new();
+        for p in 0..2u64 {
+            let mailbox = mailbox.clone();
+            let barrier = barrier.clone();
+            let drops = drops.clone();
+            usr_tasks.push(tokio::spawn(async move {
+                let mut expected_addrs = BTreeMap::new();
+                let mut items = Vec::with_capacity(16);
+                for seq in 0..16u64 {
+                    let id = 1_000 + p * 100 + seq;
+                    let b = Box::new(Probe::new(id, &drops));
+                    expected_addrs.insert(id, ptr::from_ref(b.as_ref()) as usize);
+                    items.push((id, b));
+                }
+                barrier.wait().await;
+                let mut accepted = Vec::new();
+                let mut rejected = Vec::new();
+                for (id, b) in items {
+                    let mut slot = Some(b);
+                    match mailbox.send_retained(&mut slot).await {
+                        RetainedSend::Admitted => {
+                            assert!(slot.is_none());
+                            accepted.push(id);
+                        }
+                        RetainedSend::Closed => {
+                            let ret = slot.expect("closed send_retained retains payload");
+                            assert_eq!(ret.id, id);
+                            assert_eq!(ptr::from_ref(ret.as_ref()) as usize, expected_addrs[&id]);
+                            rejected.push(id);
+                        }
+                        RetainedSend::Empty => unreachable!("initialized with Some"),
+                    }
+                }
+                (expected_addrs, accepted, rejected)
+            }));
+        }
+
+        let drainer = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(barrier.wait());
+            for _ in 0..(round % 4) {
+                std::thread::yield_now();
+            }
+            rx.drain()
+        });
+
+        let drained = drainer.await.unwrap();
+
+        let mut all_ctl_addrs = BTreeMap::new();
+        let mut all_ctl_accepted = Vec::new();
+        for t in ctl_tasks {
+            let (addrs, accepted, rejected) = timeout(GUARD, t).await.unwrap().unwrap();
+            assert_eq!(accepted.len() + rejected.len(), 96);
+            // Once a producer observes closure, every subsequent send on that producer must also reject.
+            if !rejected.is_empty() {
+                assert!(accepted.iter().all(|a| a < &rejected[0]));
+            }
+            // Verify per-producer FIFO order inside `drained.control`.
+            let drained_for_producer: Vec<u64> = drained
+                .control
+                .iter()
+                .map(|b| b.id)
+                .filter(|id| addrs.contains_key(id))
+                .collect();
+            assert_eq!(
+                drained_for_producer, accepted,
+                "control drain missed or reordered an acknowledged item"
+            );
+            all_ctl_addrs.extend(addrs);
+            all_ctl_accepted.extend(accepted);
+        }
+        assert_eq!(drained.control.len(), all_ctl_accepted.len());
+        for b in &drained.control {
+            assert_eq!(
+                ptr::from_ref(b.as_ref()) as usize,
+                all_ctl_addrs[&b.id],
+                "control drain altered Box allocation"
+            );
+        }
+
+        let mut all_usr_addrs = BTreeMap::new();
+        let mut all_usr_accepted = Vec::new();
+        for t in usr_tasks {
+            let (addrs, accepted, rejected) = timeout(GUARD, t).await.unwrap().unwrap();
+            assert_eq!(accepted.len() + rejected.len(), 16);
+            if !rejected.is_empty() {
+                assert!(accepted.iter().all(|a| a < &rejected[0]));
+            }
+            let drained_for_producer: Vec<u64> = drained
+                .user
+                .iter()
+                .map(|b| b.id)
+                .filter(|id| addrs.contains_key(id))
+                .collect();
+            assert_eq!(
+                drained_for_producer, accepted,
+                "user drain missed or reordered an acknowledged item"
+            );
+            all_usr_addrs.extend(addrs);
+            all_usr_accepted.extend(accepted);
+        }
+        assert_eq!(drained.user.len(), all_usr_accepted.len());
+        for b in &drained.user {
+            assert_eq!(
+                ptr::from_ref(b.as_ref()) as usize,
+                all_usr_addrs[&b.id],
+                "user drain altered Box allocation"
+            );
+        }
+
+        owner.close_admission();
+        drop((drained, ctl, mailbox));
+        assert_eq!(drops.total.load(Ordering::SeqCst), 2 * 96 + 2 * 16);
+        assert_eq!(drops.live.load(Ordering::SeqCst), 0);
+    }
 }

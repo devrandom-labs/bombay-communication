@@ -82,6 +82,57 @@ fn consumer_closure_during_mapping_keeps_current_accepted_tail_custody() {
 }
 
 #[test]
+fn consumer_drain_during_mapping_excludes_post_cut_item_from_drained_and_drops_at_lane_drop() {
+    let (control, user, consumer) = channel::<(u32, ReleaseNotice), ()>(Config::new(1));
+    let pre_releases = Arc::new(AtomicUsize::new(0));
+    let in_flight_releases = Arc::new(AtomicUsize::new(0));
+
+    control
+        .send((
+            1,
+            ReleaseNotice {
+                releases: Arc::clone(&pre_releases),
+            },
+        ))
+        .unwrap();
+
+    let mut drained_batch = None;
+    let admitted = control.send_map(
+        ReleaseNotice {
+            releases: Arc::clone(&in_flight_releases),
+        },
+        |in_flight| {
+            drained_batch = Some(consumer.drain());
+            (2, in_flight)
+        },
+    );
+    assert!(admitted.is_ok());
+
+    let drained = drained_batch.expect("drain ran inside mapping");
+    assert_eq!(drained.control.len(), 1);
+    assert_eq!(drained.control[0].0, 1);
+    assert_eq!(pre_releases.load(Ordering::SeqCst), 0);
+    assert_eq!(in_flight_releases.load(Ordering::SeqCst), 0);
+    drop(drained);
+    assert_eq!(pre_releases.load(Ordering::SeqCst), 1);
+    assert_eq!(in_flight_releases.load(Ordering::SeqCst), 0);
+
+    // Subsequent `send_map` calls after `drain` reject before invoking `map`.
+    let post_report: Box<[u8]> = Box::from([43, 47]);
+    let post_ptr = post_report.as_ptr();
+    let Err(ControlClosed(returned)) = control.send_map(post_report, |_| {
+        panic!("mapping must not run after consumer drain")
+    }) else {
+        panic!("post-drain send_map must return ControlClosed");
+    };
+    assert_eq!(returned.as_ptr(), post_ptr);
+    assert_eq!(&*returned, &[43, 47]);
+
+    drop((control, user));
+    assert_eq!(in_flight_releases.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn panicking_mapping_reserves_no_unpublished_control_slot() {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
