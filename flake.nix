@@ -21,7 +21,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
         rustToolchain = fenix.packages.${system}.fromToolchainFile {
           file = ./rust-toolchain.toml;
-          sha256 = "sha256-gh/xTkxKHL4eiRXzWv8KP7vfjSk61Iq48x47BEDFgfk=";
+          sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         };
         craneLib = (crane.mkLib pkgs).overrideToolchain (_: rustToolchain);
         src = craneLib.cleanCargoSource ./.;

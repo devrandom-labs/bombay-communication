@@ -1,11 +1,9 @@
 # Pinned stable toolchain shared by rustup and the Nix flake.
 [toolchain]
-channel = "1.95.0"
+channel = "1.99.0"
 components = [
-  "cargo",
-  "rustc",
-  "rust-std",
   "rustfmt",
   "clippy",
   "llvm-tools-preview",
 ]
+profile = "minimal"

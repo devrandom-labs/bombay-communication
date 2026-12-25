@@ -258,6 +258,42 @@ pub enum RetainedSend {
     Empty,
 }
 
+/// Point-in-time occupancy snapshot of a bounded user lane.
+///
+/// Sampled directly from the ring's existing ticket counters without adding
+/// extra atomics or locking producers against the consumer. Under concurrent
+/// sends and receives, [`Self::depth`] is a racy, capacity-clamped estimate
+/// that includes reserved-but-unpublished tickets (and, after `Consumer::drop`
+/// without `drain`, cancelled reservations until the lane is reclaimed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserOccupancy {
+    depth: usize,
+    capacity: usize,
+    dequeued: u64,
+}
+
+impl UserOccupancy {
+    /// Approximate number of user-lane tickets currently reserved or queued in
+    /// the ring (`<= capacity`).
+    #[must_use]
+    pub const fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Effective power-of-two ring capacity allocated for the user lane.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Monotonic count of user-lane tickets consumed (popped or advanced to the
+    /// teardown cut during [`Consumer::drain`]).
+    #[must_use]
+    pub const fn dequeued(&self) -> u64 {
+        self.dequeued
+    }
+}
+
 /// Top bit of a lane's 64-bit `tail` ticket counter, set atomically at consumer
 /// teardown to seal ticket reservation at the exact teardown cut. Ticket
 /// counters are 64-bit on every target, using `portable-atomic`'s fallback when
@@ -563,6 +599,32 @@ impl<U> UserLane<U> {
     #[inline]
     fn closed(&self) -> bool {
         self.senders.load(Ordering::Acquire) == 0
+    }
+
+    /// Sample point-in-time ring occupancy from the existing ticket counters.
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "depth_u64 is explicitly clamped to `capacity as u64` (`capacity: usize`)"
+    )]
+    fn occupancy(&self) -> UserOccupancy {
+        let capacity = self.ring.len();
+        let tail = self.tail.load(Ordering::Relaxed) & !TAIL_CLOSED;
+        let head = self.head.load(Ordering::Relaxed);
+        let depth_u64 = match tail.checked_sub(head) {
+            // A concurrent consumer may advance `head` past a stale `tail` sample,
+            // or the two `Relaxed` loads may observe out-of-order states.
+            None => 0,
+            // `pop` releases a slot's `seq` before advancing `head`, and two
+            // `Relaxed` loads are unordered, so `tail - head` can transiently
+            // exceed `capacity`; clamping guarantees `depth <= capacity`.
+            Some(raw) => raw.min(capacity as u64),
+        };
+        UserOccupancy {
+            depth: depth_u64 as usize,
+            capacity,
+            dequeued: head,
+        }
     }
 }
 
@@ -1204,6 +1266,13 @@ impl<U> UserSender<U> {
         let lane = self.lane.clone();
         UserAnchor { lane }
     }
+
+    /// Observe point-in-time user-lane occupancy without blocking or modifying
+    /// admission state.
+    #[must_use]
+    pub fn occupancy(&self) -> UserOccupancy {
+        self.lane.occupancy()
+    }
 }
 
 /// Non-owning weak capability to the user lane (address-table
@@ -1245,8 +1314,9 @@ pub struct MailboxOwner<U> {
 
 /// Admission is independent of the sender count: already acquired permits
 /// retain their sender while this owner closes every subsequent acquisition.
-/// Critical sections contain only enum replacement and sender cloning: no
-/// user code, payload destruction, or await can unwind while holding the lock.
+/// Critical sections contain only enum replacement, sender cloning, and
+/// read-only occupancy sampling: no user code, payload destruction, or await
+/// can unwind while holding the lock.
 enum MailboxAdmission<U> {
     Open(UserSender<U>),
     Closed,
@@ -1261,6 +1331,18 @@ impl<U> MailboxOwner<U> {
         #[cfg(loom)]
         let admission = self.admission.clone();
         MailboxRef { admission }
+    }
+
+    /// Observe point-in-time user-lane occupancy without modifying admission state.
+    #[must_use]
+    pub fn occupancy(&self) -> UserOccupancy {
+        let admission = self.admission.lock().expect("mailbox admission poisoned");
+        match &*admission {
+            MailboxAdmission::Open(sender) => sender.lane.occupancy(),
+            MailboxAdmission::Closed => {
+                unreachable!("live MailboxOwner always holds Open admission")
+            }
+        }
     }
 
     /// Atomically close admission with respect to deliveries through every
@@ -1470,6 +1552,23 @@ impl<U> MailboxRef<U> {
         };
         sender.try_send(item)
     }
+
+    /// Observe point-in-time user-lane occupancy while mailbox admission is
+    /// still open.
+    ///
+    /// Returns `None` once the owning [`MailboxOwner`] has closed admission.
+    #[must_use]
+    pub fn occupancy(&self) -> Option<UserOccupancy> {
+        #[cfg(not(loom))]
+        let admission = self.admission.upgrade()?;
+        #[cfg(loom)]
+        let admission = self.admission.clone();
+        let guard = admission.lock().expect("mailbox admission poisoned");
+        match &*guard {
+            MailboxAdmission::Open(sender) => Some(sender.lane.occupancy()),
+            MailboxAdmission::Closed => None,
+        }
+    }
 }
 
 impl<U> Clone for UserAnchor<U> {
@@ -1499,14 +1598,22 @@ impl<U> UserAnchor<U> {
         let lane = self.lane.upgrade()?;
         #[cfg(loom)]
         let lane = self.lane.clone();
-        lane.senders
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        #[cfg(not(loom))]
+        let updated = lane
+            .senders
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 // Conditional: succeed only while the count is nonzero — a
                 // zero count is terminal (the lane is closed) and must never
                 // be incremented, or the anchor would resurrect the lane.
                 if n == 0 { None } else { n.checked_add(1) }
-            })
-            .ok()?;
+            });
+        #[cfg(loom)]
+        let updated = lane
+            .senders
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n == 0 { None } else { n.checked_add(1) }
+            });
+        updated.ok()?;
         Some(UserSender { lane })
     }
 
@@ -1550,6 +1657,20 @@ impl<U> UserAnchor<U> {
             return Err(TrySendError::Closed(item));
         };
         sender.try_send(item)
+    }
+
+    /// Observe point-in-time user-lane occupancy without acquiring a live
+    /// sender permit.
+    ///
+    /// Returns `None` once all [`UserSender`] handles and the [`Consumer`] have
+    /// been dropped and the lane has been reclaimed.
+    #[must_use]
+    pub fn occupancy(&self) -> Option<UserOccupancy> {
+        #[cfg(not(loom))]
+        let lane = self.lane.upgrade()?;
+        #[cfg(loom)]
+        let lane = self.lane.clone();
+        Some(lane.occupancy())
     }
 }
 
@@ -1998,6 +2119,12 @@ impl<C, U> Consumer<C, U> {
             }
             core.notify.wait();
         }
+    }
+
+    /// Observe point-in-time user-lane occupancy from the consumer side.
+    #[must_use]
+    pub fn occupancy(&self) -> UserOccupancy {
+        self.usr.occupancy()
     }
 
     /// Consume the consumer and return everything still queued on both lanes,
