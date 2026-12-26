@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.7"
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.99.0"
 license = "MIT OR Apache-2.0"
 authors = ["Joel DSouza <joel@devrandom.co>"]
 repository = "https://github.com/devrandom-labs/bombay-communication"
