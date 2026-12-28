@@ -1,5 +1,6 @@
 use communication::{
-    Capacity, Config, MailboxRef, Received, RetainedSend, TrySendError, UserClosed, mailbox_channel,
+    Capacity, Config, Mailbox, MailboxRef, Received, RetainedSend, TrySendError, UserClosed,
+    UserPriority, mailbox_channel,
 };
 use std::cell::Cell;
 use std::future::Future;
@@ -14,8 +15,12 @@ use tokio::sync::Barrier;
 
 #[tokio::test]
 async fn pinned_payloads_preserve_consumer_mobility_and_complete_delivery() {
-    let (control, owner, mailbox, receiver) =
-        mailbox_channel::<PhantomPinned, PhantomPinned>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: receiver,
+    } = mailbox_channel::<PhantomPinned, PhantomPinned>(Config::new(2));
     let mut receiver = pin!(receiver);
     let receiver = Pin::get_mut(receiver.as_mut());
     let control_delivery = control.send(PhantomPinned);
@@ -29,7 +34,7 @@ async fn pinned_payloads_preserve_consumer_mobility_and_complete_delivery() {
     assert!(control_delivery.is_ok());
     assert!(user_delivery.is_ok());
     assert!(matches!(control_message, Some(Received::Control(_))));
-    assert!(matches!(user_message, Some(Received::User(_))));
+    assert!(matches!(user_message, Some(Received::User { .. })));
     assert!(matches!(terminal, Some(Received::UserLaneClosed)));
     assert!(exhausted.is_none());
 }
@@ -52,8 +57,12 @@ impl Wake for CapacityWakes {
 
 #[test]
 fn capacity_observation_wakes_on_a_non_stride_pop_without_taking_the_original() {
-    let (control, owner, mailbox, mut receiver) =
-        mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
     let wakes = Arc::new(CapacityWakes::default());
     let waker = Waker::from(wakes.clone());
     let mut context = Context::from_waker(&waker);
@@ -94,17 +103,31 @@ fn capacity_observation_wakes_on_a_non_stride_pop_without_taking_the_original() 
         tail.push(receiving.as_mut().poll(&mut context));
     }
     let expected = [
-        Poll::Ready(Some(Received::User(Box::new(MoveOnly(2))))),
-        Poll::Ready(Some(Received::User(Box::new(MoveOnly(3))))),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: Box::new(MoveOnly(2)),
+        })),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: Box::new(MoveOnly(3)),
+        })),
         Poll::Ready(Some(Received::UserLaneClosed)),
         Poll::Ready(None),
     ];
     let delivered_allocation = match &tail[1] {
-        Poll::Ready(Some(Received::User(delivered))) => Some(ptr::from_ref(delivered.as_ref())),
+        Poll::Ready(Some(Received::User {
+            item: delivered, ..
+        })) => Some(ptr::from_ref(delivered.as_ref())),
         _ => None,
     };
-    let expected_prefix = Poll::Ready(Some(Received::User(Box::new(MoveOnly(0)))));
-    let expected_released = Poll::Ready(Some(Received::User(Box::new(MoveOnly(1)))));
+    let expected_prefix = Poll::Ready(Some(Received::User {
+        priority: UserPriority::Normal,
+        item: Box::new(MoveOnly(0)),
+    }));
+    let expected_released = Poll::Ready(Some(Received::User {
+        priority: UserPriority::Normal,
+        item: Box::new(MoveOnly(1)),
+    }));
     assert_eq!(prefix, expected_prefix);
     assert_eq!(released, expected_released);
     assert!(matches!(
@@ -124,7 +147,12 @@ fn capacity_observation_wakes_on_a_non_stride_pop_without_taking_the_original() 
 
 #[test]
 fn capacity_observation_closes_while_a_preclose_sender_still_owns_its_permit() {
-    let (control, owner, mailbox, mut receiver) = mailbox_channel::<(), MoveOnly>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), MoveOnly>(Config::new(2));
     mailbox.try_send(MoveOnly(11)).unwrap();
     mailbox.try_send(MoveOnly(13)).unwrap();
     let mut preclose = Box::pin(mailbox.send(MoveOnly(17)));
@@ -160,9 +188,18 @@ fn capacity_observation_closes_while_a_preclose_sender_still_owns_its_permit() {
         cleanup.push(receiving.as_mut().poll(&mut sender_context));
     }
     let expected = [
-        Poll::Ready(Some(Received::User(MoveOnly(11)))),
-        Poll::Ready(Some(Received::User(MoveOnly(13)))),
-        Poll::Ready(Some(Received::User(MoveOnly(17)))),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(11),
+        })),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(13),
+        })),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(17),
+        })),
         Poll::Ready(Some(Received::UserLaneClosed)),
         Poll::Ready(None),
     ];
@@ -178,7 +215,12 @@ fn capacity_observation_closes_while_a_preclose_sender_still_owns_its_permit() {
 
 #[test]
 fn capacity_observation_returns_closed_on_consumer_teardown_without_losing_queued_work() {
-    let (control, owner, mailbox, receiver) = mailbox_channel::<(), MoveOnly>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: receiver,
+    } = mailbox_channel::<(), MoveOnly>(Config::new(2));
     mailbox.try_send(MoveOnly(19)).unwrap();
     mailbox.try_send(MoveOnly(23)).unwrap();
     let wakes = Arc::new(CapacityWakes::default());
@@ -197,13 +239,18 @@ fn capacity_observation_returns_closed_on_consumer_teardown_without_losing_queue
     assert!(teardown_wakes > 0);
     assert!(matches!(&closed, Poll::Ready(Capacity::Closed)));
     assert_eq!(drained.control, []);
-    assert_eq!(drained.user, [MoveOnly(19), MoveOnly(23)]);
+    assert_eq!(drained.normal, [MoveOnly(19), MoveOnly(23)]);
     assert!(matches!(&rejected, Err(TrySendError::Closed(MoveOnly(29)))));
 }
 
 #[test]
 fn capacity_observer_withdrawal_and_competition_preserve_native_sender_progress() {
-    let (control, owner, mailbox, mut receiver) = mailbox_channel::<(), MoveOnly>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), MoveOnly>(Config::new(2));
     mailbox.try_send(MoveOnly(31)).unwrap();
     mailbox.try_send(MoveOnly(37)).unwrap();
     let first_wakes = Arc::new(CapacityWakes::default());
@@ -254,10 +301,22 @@ fn capacity_observer_withdrawal_and_competition_preserve_native_sender_progress(
     let after_cancellation_wakes = second_wakes.0.load(Ordering::Relaxed);
     let retained_allocation = ptr::from_ref(outside.as_ref());
     let expected = [
-        Poll::Ready(Some(Received::User(MoveOnly(31)))),
-        Poll::Ready(Some(Received::User(MoveOnly(37)))),
-        Poll::Ready(Some(Received::User(MoveOnly(43)))),
-        Poll::Ready(Some(Received::User(MoveOnly(41)))),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(31),
+        })),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(37),
+        })),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(43),
+        })),
+        Poll::Ready(Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(41),
+        })),
         Poll::Ready(Some(Received::UserLaneClosed)),
         Poll::Ready(None),
     ];
@@ -279,7 +338,12 @@ fn capacity_observer_withdrawal_and_competition_preserve_native_sender_progress(
 
 #[tokio::test]
 async fn close_rejects_stale_refs_with_the_exact_payload_and_drains_accepted_work() {
-    let (control, owner, actor_ref, mut receiver) = mailbox_channel::<(), MoveOnly>(Config::new(8));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), MoveOnly>(Config::new(8));
     let stale = actor_ref.clone();
 
     actor_ref.send(MoveOnly(1)).await.unwrap();
@@ -306,8 +370,14 @@ async fn close_rejects_stale_refs_with_the_exact_payload_and_drains_accepted_wor
     let exhausted = receiver.recv().await;
     let trace = [first, second, terminal, exhausted];
     let expected = [
-        Some(Received::User(MoveOnly(1))),
-        Some(Received::User(MoveOnly(2))),
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(1),
+        }),
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(2),
+        }),
         Some(Received::UserLaneClosed),
         None,
     ];
@@ -319,8 +389,12 @@ async fn close_rejects_stale_refs_with_the_exact_payload_and_drains_accepted_wor
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn close_racing_delivery_has_one_exact_linearizable_outcome() {
     for value in 0..500 {
-        let (control, owner, actor_ref, mut receiver) =
-            mailbox_channel::<(), MoveOnly>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), MoveOnly>(Config::new(2));
         let barrier = Arc::new(Barrier::new(3));
         let sender_barrier = barrier.clone();
         let closer_barrier = barrier.clone();
@@ -342,7 +416,13 @@ async fn close_racing_delivery_has_one_exact_linearizable_outcome() {
         let first = receiver.recv().await;
         match result {
             Ok(()) => {
-                assert_eq!(first, Some(Received::User(MoveOnly(value))));
+                assert_eq!(
+                    first,
+                    Some(Received::User {
+                        priority: UserPriority::Normal,
+                        item: MoveOnly(value)
+                    })
+                );
                 assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
             }
             Err(TrySendError::Closed(returned)) => {
@@ -357,7 +437,12 @@ async fn close_racing_delivery_has_one_exact_linearizable_outcome() {
 
 #[tokio::test]
 async fn delivery_admitted_before_close_finishes_before_terminal_marker() {
-    let (control, owner, actor_ref, mut receiver) = mailbox_channel::<(), MoveOnly>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), MoveOnly>(Config::new(2));
     actor_ref.try_send(MoveOnly(0)).unwrap();
     actor_ref.try_send(MoveOnly(1)).unwrap();
 
@@ -371,9 +456,27 @@ async fn delivery_admitted_before_close_finishes_before_terminal_marker() {
     );
 
     owner.close_admission();
-    assert_eq!(receiver.recv().await, Some(Received::User(MoveOnly(0))));
-    assert_eq!(receiver.recv().await, Some(Received::User(MoveOnly(1))));
-    assert_eq!(receiver.recv().await, Some(Received::User(MoveOnly(2))));
+    assert_eq!(
+        receiver.recv().await,
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(0)
+        })
+    );
+    assert_eq!(
+        receiver.recv().await,
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(1)
+        })
+    );
+    assert_eq!(
+        receiver.recv().await,
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: MoveOnly(2)
+        })
+    );
     blocked.await.unwrap().unwrap();
     assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
 
@@ -383,8 +486,12 @@ async fn delivery_admitted_before_close_finishes_before_terminal_marker() {
 
 #[tokio::test]
 async fn closed_owner_denies_a_new_delivery_while_a_preclose_permit_survives() {
-    let (control, owner, mailbox, mut receiver) =
-        mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
     let first = Box::new(MoveOnly(1));
     let first_allocation = ptr::from_ref(first.as_ref());
     let second = Box::new(MoveOnly(2));
@@ -407,7 +514,7 @@ async fn closed_owner_denies_a_new_delivery_while_a_preclose_permit_survives() {
     assert_eq!(closed_control, Some(()));
     for _ in 0..2 {
         let event = receiver.recv().await.unwrap();
-        let Received::User(payload) = event else {
+        let Received::User { item: payload, .. } = event else {
             panic!("admitted prefix precedes terminal marker");
         };
         trace.push(payload);
@@ -425,7 +532,7 @@ async fn closed_owner_denies_a_new_delivery_while_a_preclose_permit_survives() {
     loop {
         let event = receiver.recv().await.unwrap();
         match event {
-            Received::User(payload) => trace.push(payload),
+            Received::User { item: payload, .. } => trace.push(payload),
             Received::UserLaneClosed => break,
             Received::Control(()) => panic!("all control events were accounted for"),
         }
@@ -460,8 +567,12 @@ async fn closed_owner_denies_a_new_delivery_while_a_preclose_permit_survives() {
 
 #[tokio::test]
 async fn constructing_a_delivery_before_close_does_not_acquire_admission() {
-    let (control, owner, mailbox, mut receiver) =
-        mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
     let payload = Box::new(MoveOnly(29));
     let allocation = ptr::from_ref(payload.as_ref());
     let delivery = mailbox.send(payload);
@@ -496,8 +607,12 @@ impl Drop for DropCountedDelivery {
 #[tokio::test]
 async fn cancelling_a_preclose_delivery_releases_its_sender_without_closing_owner() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let (control, owner, mailbox, mut receiver) =
-        mailbox_channel::<(), DropCountedDelivery>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), DropCountedDelivery>(Config::new(2));
     for message_id in [31, 37] {
         mailbox
             .try_send(DropCountedDelivery {
@@ -534,16 +649,28 @@ async fn cancelling_a_preclose_delivery_releases_its_sender_without_closing_owne
     let observed: Vec<Option<Received<(), u32>>> = trace
         .iter()
         .map(|event| match event {
-            Some(Received::User(payload)) => Some(Received::User(payload.message_id)),
+            Some(Received::User { item: payload, .. }) => Some(Received::User {
+                priority: UserPriority::Normal,
+                item: payload.message_id,
+            }),
             Some(Received::UserLaneClosed) => Some(Received::UserLaneClosed),
             None => None,
             Some(Received::Control(())) => panic!("no control traffic was offered"),
         })
         .collect();
     let expected = [
-        Some(Received::User(31)),
-        Some(Received::User(37)),
-        Some(Received::User(43)),
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 31,
+        }),
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 37,
+        }),
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 43,
+        }),
         Some(Received::UserLaneClosed),
         None,
     ];
@@ -587,8 +714,12 @@ impl Drop for ReenteringDelivery {
 
 #[test]
 fn queued_delivery_destruction_can_reenter_closed_admission() {
-    let (control, owner, mailbox, receiver) =
-        mailbox_channel::<(), ReenteringDelivery>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: receiver,
+    } = mailbox_channel::<(), ReenteringDelivery>(Config::new(2));
     let trace = Arc::new(Mutex::new(Vec::new()));
     let queued = ReenteringDelivery {
         message_id: 47,
@@ -610,7 +741,12 @@ fn queued_delivery_destruction_can_reenter_closed_admission() {
 
 #[tokio::test]
 async fn admission_accepts_send_payloads_without_a_sync_bound() {
-    let (control, owner, mailbox, mut receiver) = mailbox_channel::<(), Cell<u32>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<(), Cell<u32>>(Config::new(2));
     let admitted = thread::scope(|threads| {
         threads
             .spawn(|| mailbox.try_send(Cell::new(53)))
@@ -620,7 +756,7 @@ async fn admission_accepts_send_payloads_without_a_sync_bound() {
     admitted.unwrap();
     owner.close_admission();
     let delivered = receiver.recv().await;
-    let Some(Received::User(message)) = delivered else {
+    let Some(Received::User { item: message, .. }) = delivered else {
         panic!("non-Sync message was not delivered");
     };
     let message_id = message.into_inner();
@@ -634,7 +770,8 @@ async fn admission_accepts_send_payloads_without_a_sync_bound() {
 
 mod capacity_notification {
     use super::{
-        Capacity, CapacityWakes, Config, MoveOnly, Received, TrySendError, mailbox_channel, thread,
+        Capacity, CapacityWakes, Config, Mailbox, MoveOnly, Received, TrySendError,
+        mailbox_channel, thread,
     };
     use std::future::{Future, poll_fn};
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -679,8 +816,12 @@ mod capacity_notification {
         });
         let first_allocation = ptr::from_ref(first.as_ref());
         let second_allocation = ptr::from_ref(second.as_ref());
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<Delivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<Delivery>>(Config::new(2));
         mailbox.try_send(first).unwrap();
         mailbox.try_send(second).unwrap();
         let notifications = Arc::new(AtomicUsize::new(0));
@@ -700,7 +841,7 @@ mod capacity_notification {
         drop(control);
         let dropped_after_cleanup = dropped.lock().unwrap().clone();
         let remaining: Vec<_> = drained
-            .user
+            .normal
             .iter()
             .map(|original| (original.id, ptr::from_ref(original.as_ref())))
             .collect();
@@ -726,8 +867,12 @@ mod capacity_notification {
             ptr::from_ref(first.as_ref()),
             ptr::from_ref(second.as_ref()),
         ];
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<u32, Box<Delivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<u32, Box<Delivery>>(Config::new(2));
         mailbox.try_send(first).unwrap();
         mailbox.try_send(second).unwrap();
         let notifications = Arc::new(AtomicUsize::new(0));
@@ -779,7 +924,7 @@ mod capacity_notification {
         let delivered: Vec<_> = trace
             .iter()
             .filter_map(|received| match received {
-                Poll::Ready(Some(Received::User(original))) => {
+                Poll::Ready(Some(Received::User { item: original, .. })) => {
                     Some((original.id, ptr::from_ref(original.as_ref())))
                 }
                 _ => None,
@@ -810,15 +955,19 @@ mod capacity_notification {
         ));
         assert!(matches!(&trace[4], Poll::Ready(None)));
         assert!(drained.control.is_empty());
-        assert!(drained.user.is_empty());
+        assert!(drained.normal.is_empty());
         assert!(dropped_after_cleanup.is_empty());
     }
 
     #[test]
     fn surrendering_the_consumer_after_wake_unwind_drops_each_original_once() {
         let dropped = Arc::new(Mutex::new(Vec::with_capacity(2)));
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<Delivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<Delivery>>(Config::new(2));
         for id in [83, 89] {
             let admitted = mailbox.try_send(Box::new(Delivery {
                 id,
@@ -853,8 +1002,12 @@ mod capacity_notification {
 
     #[test]
     fn owner_close_preserves_custody_without_foreign_panic_sibling_progress() {
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
         let [first, second] = [97, 101].map(|id| Box::new(MoveOnly(id)));
         let allocations = [
             ptr::from_ref(first.as_ref()),
@@ -892,7 +1045,7 @@ mod capacity_notification {
         let delivered: Vec<_> = trace
             .iter()
             .filter_map(|event| match event {
-                Poll::Ready(Some(Received::User(original))) => {
+                Poll::Ready(Some(Received::User { item: original, .. })) => {
                     Some((original.0, ptr::from_ref(original.as_ref())))
                 }
                 _ => None,
@@ -913,7 +1066,7 @@ mod capacity_notification {
         ));
         assert!(matches!(&trace[3], Poll::Ready(None)));
         assert!(drained.control.is_empty());
-        assert!(drained.user.is_empty());
+        assert!(drained.normal.is_empty());
         eprintln!(
             "foreign-waker panic during owner close: sibling wakes observed={healthy_wakes}; scheduling is not guaranteed"
         );
@@ -922,8 +1075,12 @@ mod capacity_notification {
     #[test]
     fn consumer_disposal_preserves_custody_without_foreign_panic_sibling_progress() {
         let dropped = Arc::new(Mutex::new(Vec::with_capacity(3)));
-        let (control, owner, mailbox, receiver) =
-            mailbox_channel::<(), Box<Delivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: receiver,
+        } = mailbox_channel::<(), Box<Delivery>>(Config::new(2));
         for id in [107, 109] {
             let admitted = mailbox.try_send(Box::new(Delivery {
                 id,
@@ -991,8 +1148,12 @@ mod capacity_notification {
             ptr::from_ref(first.as_ref()),
             ptr::from_ref(second.as_ref()),
         ];
-        let (control, owner, mailbox, receiver) =
-            mailbox_channel::<(), Box<Delivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: receiver,
+        } = mailbox_channel::<(), Box<Delivery>>(Config::new(2));
         let mut owner = Some(owner);
         mailbox.try_send(first).unwrap();
         mailbox.try_send(second).unwrap();
@@ -1060,7 +1221,7 @@ mod capacity_notification {
         let delivered: Vec<_> = trace
             .iter()
             .filter_map(|event| match event {
-                Poll::Ready(Some(Received::User(original))) => {
+                Poll::Ready(Some(Received::User { item: original, .. })) => {
                     Some((original.id, ptr::from_ref(original.as_ref())))
                 }
                 _ => None,
@@ -1091,7 +1252,7 @@ mod capacity_notification {
                 ));
                 assert!(matches!(&trace[3], Poll::Ready(None)));
                 assert!(
-                    matches!(&drained, Some(drained) if drained.control.is_empty() && drained.user.is_empty())
+                    matches!(&drained, Some(drained) if drained.control.is_empty() && drained.normal.is_empty())
                 );
                 assert!(dropped_after_cleanup.is_empty());
             }
@@ -1121,8 +1282,9 @@ mod capacity_notification {
 
 mod send_retained_custody {
     use super::{
-        Capacity, CapacityWakes, Cell, Config, Context, DropCountedDelivery, Future, MoveOnly,
-        Poll, Received, RetainedSend, Wake, Waker, mailbox_channel, pin, ptr,
+        Capacity, CapacityWakes, Cell, Config, Context, DropCountedDelivery, Future, Mailbox,
+        MoveOnly, Poll, Received, RetainedSend, UserPriority, Wake, Waker, mailbox_channel, pin,
+        ptr,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1140,8 +1302,12 @@ mod send_retained_custody {
     #[tokio::test]
     async fn empty_slot_is_refused_without_acquiring_admission_and_unpolled_future_takes_no_permit()
     {
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
 
         // Fill the mailbox so any permit held by an empty or unpolled future would
         // remain alive across a park and block `UserLaneClosed`.
@@ -1179,11 +1345,17 @@ mod send_retained_custody {
         // unpolled future acquired a permit, `UserLaneClosed` fires immediately!
         assert_eq!(
             receiver.recv().await,
-            Some(Received::User(Box::new(MoveOnly(1))))
+            Some(Received::User {
+                priority: UserPriority::Normal,
+                item: Box::new(MoveOnly(1))
+            })
         );
         assert_eq!(
             receiver.recv().await,
-            Some(Received::User(Box::new(MoveOnly(2))))
+            Some(Received::User {
+                priority: UserPriority::Normal,
+                item: Box::new(MoveOnly(2))
+            })
         );
         assert_eq!(receiver.recv().await, Some(Received::UserLaneClosed));
 
@@ -1199,8 +1371,12 @@ mod send_retained_custody {
 
     #[tokio::test]
     async fn preclose_permit_completes_on_capacity_wakeup_while_postclose_retains_original() {
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<MoveOnly>>(Config::new(2));
         let b1 = Box::new(MoveOnly(10));
         let b2 = Box::new(MoveOnly(20));
         let a1 = ptr::from_ref(b1.as_ref());
@@ -1235,7 +1411,7 @@ mod send_retained_custody {
 
         // Pop both queued messages so the consumer wakes the parked pre-close sender
         // (capacity wakeup via stride-0 pop at head 0).
-        let Some(Received::User(got1)) = receiver.recv().await else {
+        let Some(Received::User { item: got1, .. }) = receiver.recv().await else {
             panic!("expected first user item");
         };
         assert_eq!(ptr::from_ref(got1.as_ref()), a1);
@@ -1254,12 +1430,12 @@ mod send_retained_custody {
             "admitted send_retained takes the slot once"
         );
 
-        let Some(Received::User(got2)) = receiver.recv().await else {
+        let Some(Received::User { item: got2, .. }) = receiver.recv().await else {
             panic!("expected second user item");
         };
         assert_eq!(ptr::from_ref(got2.as_ref()), a2);
 
-        let Some(Received::User(got3)) = receiver.recv().await else {
+        let Some(Received::User { item: got3, .. }) = receiver.recv().await else {
             panic!("pre-close send_retained must deliver before UserLaneClosed");
         };
         assert_eq!(got3.0, 30);
@@ -1273,8 +1449,12 @@ mod send_retained_custody {
     #[tokio::test]
     async fn dropping_pending_send_retained_preserves_exact_allocation_and_releases_permit() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
         for message_id in [51, 52] {
             mailbox
                 .try_send(Box::new(DropCountedDelivery {
@@ -1310,10 +1490,10 @@ mod send_retained_custody {
 
         // Because dropping `pending` released its temporary sender permit, draining
         // the two queued items immediately yields `UserLaneClosed` without hanging!
-        let Some(Received::User(d1)) = receiver.recv().await else {
+        let Some(Received::User { item: d1, .. }) = receiver.recv().await else {
             panic!("expected 51");
         };
-        let Some(Received::User(d2)) = receiver.recv().await else {
+        let Some(Received::User { item: d2, .. }) = receiver.recv().await else {
             panic!("expected 52");
         };
         assert_eq!([d1.message_id, d2.message_id], [51, 52]);
@@ -1344,8 +1524,12 @@ mod send_retained_custody {
         }
 
         let dropped = Arc::new(Mutex::new(Vec::new()));
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<Tracked>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<Tracked>>(Config::new(2));
 
         // Park `receiver.recv()` with a waker that panics when notified after ring publication.
         let wake_calls = Arc::new(AtomicUsize::new(0));
@@ -1388,8 +1572,9 @@ mod send_retained_custody {
             // Complete the already-pinned `receiving` poll with a non-panicking waker:
             // the single committed original arrives once!
             let mut noop_cx = Context::from_waker(Waker::noop());
-            let Poll::Ready(Some(Received::User(delivered))) =
-                receiving.as_mut().poll(&mut noop_cx)
+            let Poll::Ready(Some(Received::User {
+                item: delivered, ..
+            })) = receiving.as_mut().poll(&mut noop_cx)
             else {
                 panic!("committed item must be delivered once");
             };
@@ -1410,8 +1595,12 @@ mod send_retained_custody {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn send_retained_future_is_send_for_non_sync_payload() {
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Cell<u32>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Cell<u32>>(Config::new(2));
         let spawned = tokio::spawn({
             let mailbox = mailbox.clone();
             async move {
@@ -1425,7 +1614,7 @@ mod send_retained_custody {
         assert!(emptied);
         owner.close_admission();
         drop(control);
-        let Some(Received::User(cell)) = receiver.recv().await else {
+        let Some(Received::User { item: cell, .. }) = receiver.recv().await else {
             panic!("expected non-Sync user payload");
         };
         assert_eq!(cell.into_inner(), 91);
@@ -1437,8 +1626,12 @@ mod send_retained_custody {
     async fn cancelling_pending_send_retained_under_panicking_consumer_waker_still_retires_permit()
     {
         let drops = Arc::new(AtomicUsize::new(0));
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
         for message_id in [141, 142] {
             mailbox
                 .try_send(Box::new(DropCountedDelivery {
@@ -1462,8 +1655,8 @@ mod send_retained_custody {
 
         // Drain the two queued items so `pending` holds the sole remaining permit
         // on an empty ring.
-        assert!(matches!(receiver.recv().await, Some(Received::User(_))));
-        assert!(matches!(receiver.recv().await, Some(Received::User(_))));
+        assert!(matches!(receiver.recv().await, Some(Received::User { .. })));
+        assert!(matches!(receiver.recv().await, Some(Received::User { .. })));
         assert_eq!(drops.load(Ordering::Relaxed), 2);
 
         let wake_calls = Arc::new(AtomicUsize::new(0));
@@ -1508,8 +1701,12 @@ mod send_retained_custody {
     #[test]
     fn teardown_capacity_waker_panic_still_wakes_parked_send_retained() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let (control, owner, mailbox, receiver) =
-            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: receiver,
+        } = mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
         for message_id in [151, 152] {
             mailbox
                 .try_send(Box::new(DropCountedDelivery {
@@ -1568,8 +1765,12 @@ mod send_retained_custody {
     #[test]
     fn teardown_with_two_panicking_wakers_propagates_first_and_preserves_custody() {
         let drops = Arc::new(AtomicUsize::new(0));
-        let (_control, owner, mailbox, receiver) =
-            mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
+        let Mailbox {
+            control: _control,
+            owner,
+            actor_ref: mailbox,
+            consumer: receiver,
+        } = mailbox_channel::<(), Box<DropCountedDelivery>>(Config::new(2));
         for message_id in [161, 162] {
             mailbox
                 .try_send(Box::new(DropCountedDelivery {

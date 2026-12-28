@@ -15,7 +15,7 @@
 //!    the end-marker is read, control is read via `recv_control`, then the
 //!    control lane dies and `recv_control` returns `None`.
 
-use communication::{Config, Received, TrySendError, UserClosed, channel};
+use communication::{Channel, Config, Received, TrySendError, UserClosed, UserPriority, channel};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
@@ -28,10 +28,14 @@ struct MoveOnly(u64);
 
 #[tokio::test]
 async fn anchor_clone_supports_move_only_items() {
-    let (_control, user, mut consumer) = channel::<(), MoveOnly>(Config::new(2));
+    let Channel {
+        control: _control,
+        user,
+        mut consumer,
+    } = channel::<(), MoveOnly>(Config::new(2));
     let anchor = user.anchor().clone();
     anchor.send(MoveOnly(7)).await.unwrap();
-    let Some(Received::User(item)) = consumer.recv().await else {
+    let Some(Received::User { item, .. }) = consumer.recv().await else {
         panic!("move-only user item must be delivered");
     };
     assert_eq!(item.0, 7);
@@ -39,7 +43,11 @@ async fn anchor_clone_supports_move_only_items() {
 
 #[tokio::test]
 async fn parked_recv_wakes_with_user_lane_closed_on_last_sender_drop() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(8));
     // Two barriers, no sleeps: the first starts both tasks together, the
     // second releases the drop only after bounded yields on this
     // current-thread runtime have provably parked `recv` (the assert below
@@ -102,7 +110,11 @@ async fn parked_recv_wakes_with_user_lane_closed_on_last_sender_drop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recv_control_flows_with_full_user_ring() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(2));
     usr.try_send(10).unwrap();
     usr.try_send(11).unwrap(); // ring FULL (capacity rounds to 2)
     let mut blocked = tokio::spawn({
@@ -141,11 +153,17 @@ async fn recv_control_flows_with_full_user_ring() {
     // send then lands and its item follows.
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(10))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 10
+        })
     ));
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(11))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 11
+        })
     ));
     blocked
         .await
@@ -153,7 +171,10 @@ async fn recv_control_flows_with_full_user_ring() {
         .expect("blocked send resolves once recv makes room");
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(12))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 12
+        })
     ));
 
     drop(usr);
@@ -172,7 +193,11 @@ async fn recv_control_flows_with_full_user_ring() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_for_restart_shape() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(4));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(4));
     usr.try_send(1).unwrap();
     usr.try_send(2).unwrap();
     drop(usr); // the actor's user handles are gone — drain-stop
@@ -180,11 +205,17 @@ async fn parked_for_restart_shape() {
     // Remaining user work drains first, then the one-shot marker lands.
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(1))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 1
+        })
     ));
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(2))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 2
+        })
     ));
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
@@ -230,7 +261,11 @@ async fn parked_for_restart_shape() {
 /// the final `recv() -> None`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_clone_does_not_hold_lane_open() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(8));
     let a1 = usr.anchor();
     let a2 = a1.clone();
     let a3 = a1.clone();
@@ -238,7 +273,10 @@ async fn anchor_clone_does_not_hold_lane_open() {
     drop(usr);
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(1))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 1
+        })
     ));
     assert!(
         matches!(
@@ -262,7 +300,11 @@ async fn anchor_clone_does_not_hold_lane_open() {
 /// live — through `upgrade`, through `send`, and through `try_send`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_send_while_live() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(8));
     let anchor = usr.anchor();
     let upgraded = anchor.upgrade().expect("a counting sender is live");
     upgraded.try_send(10).unwrap();
@@ -274,7 +316,7 @@ async fn anchor_send_while_live() {
 
     let mut users = Vec::new();
     while let Some(x) = timeout(GUARD, rx.recv()).await.expect("recv stalled") {
-        if let Received::User(u) = x {
+        if let Received::User { item: u, .. } = x {
             users.push(u);
         }
     }
@@ -289,7 +331,11 @@ async fn anchor_send_while_live() {
 /// and `try_send` return the ORIGINAL payload as closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_fails_after_last_sender() {
-    let (_ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(8));
     let anchor = usr.anchor();
     drop(usr);
     assert!(matches!(
@@ -317,7 +363,11 @@ async fn anchor_fails_after_last_sender() {
 /// Anchors fail once the CONSUMER is dropped and never resurrect a lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_fails_after_consumer_drop() {
-    let (ctl, usr, rx) = channel::<u32, u32>(Config::new(8));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, u32>(Config::new(8));
     let anchor = usr.anchor();
     drop(rx);
     match anchor.try_send(7) {
@@ -339,7 +389,11 @@ async fn anchor_fails_after_consumer_drop() {
 /// marker before the in-flight delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_anchor_send_holds_lane_open() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(2));
     let anchor = usr.anchor();
     usr.try_send(0).unwrap();
     usr.try_send(1).unwrap(); // ring FULL
@@ -354,17 +408,26 @@ async fn blocked_anchor_send_holds_lane_open() {
 
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(0))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 0
+        })
     ));
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(1))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 1
+        })
     ));
     // The consumer's pre-park release wakes the blocked send; its item
     // arrives BEFORE the end-marker — closure cannot overtake the delivery.
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(2))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 2
+        })
     ));
     assert!(
         matches!(
@@ -387,7 +450,11 @@ async fn blocked_anchor_send_holds_lane_open() {
 /// (gate 6): the lane can then close normally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_anchor_send_releases_liveness() {
-    let (_ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(2));
     let anchor = usr.anchor();
     usr.try_send(0).unwrap();
     usr.try_send(1).unwrap(); // ring FULL
@@ -403,11 +470,17 @@ async fn cancelled_anchor_send_releases_liveness() {
     drop(usr); // last counting sender — the cancelled send must not hold the lane
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(0))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 0
+        })
     ));
     assert!(matches!(
         timeout(GUARD, rx.recv()).await.expect("recv stalled"),
-        Some(Received::User(1))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 1
+        })
     ));
     assert!(
         matches!(
@@ -424,7 +497,11 @@ async fn cancelled_anchor_send_releases_liveness() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anchor_racing_last_drop_is_linearizable() {
     for round in 0..300u32 {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(8));
         let anchor = usr.anchor();
         let b = Arc::new(Barrier::new(3));
         let b2 = b.clone();
@@ -447,7 +524,7 @@ async fn anchor_racing_last_drop_is_linearizable() {
         let mut marker_seen = false;
         loop {
             match timeout(GUARD, rx.recv()).await.expect("recv stalled") {
-                Some(Received::User(u)) => {
+                Some(Received::User { item: u, .. }) => {
                     assert_eq!(u, round, "foreign item in the stream");
                     assert!(
                         !marker_seen,

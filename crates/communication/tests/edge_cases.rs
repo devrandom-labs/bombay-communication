@@ -21,7 +21,7 @@
 //!    `Drained` nor discarded. The linearization rule (ring-slot publish) and
 //!    the full ownership oracle live in `tests/teardown_oracle.rs`.
 //! 4. `default_config_is_pure_strict_priority` — `Config::new` ships
-//!    `aging_cap = 0`: under a control flood users starve. That is a
+//!    without control aging: under a control flood users starve. That is a
 //!    deliberate, oracle-fixed default (the P1 test depends on it) — this pins
 //!    the semantics so the tradeoff is explicit, not accidental.
 //! 5. `closed_empty_recv_returns_none_repeatedly` — pins the load-bearing
@@ -30,7 +30,8 @@
 //!    `else` panics. Since the lane-lifecycle addition the one-shot
 //!    `UserLaneClosed` end-marker precedes the first `None`.
 
-use communication::{Config, Received, channel};
+use communication::{Channel, Config, Received, channel};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -39,7 +40,11 @@ const GUARD: Duration = Duration::from_secs(5);
 #[tokio::test]
 async fn cap_zero_rendezvous_loses_nothing() {
     const N: u32 = 200;
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(0).with_aging_cap(3));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(0).with_control_aging(NonZeroUsize::new(3).unwrap()));
     let producer = tokio::spawn(async move {
         for i in 0..N {
             // Rendezvous lane: each send parks until the consumer takes it.
@@ -55,7 +60,7 @@ async fn cap_zero_rendezvous_loses_nothing() {
             .await
             .expect("rendezvous recv stalled")
         {
-            Some(Received::User(u)) => got_u.push(u),
+            Some(Received::User { item: u, .. }) => got_u.push(u),
             Some(Received::Control(c)) => got_c.push(c),
             // End-marker (post-#225 lane-lifecycle addition): not a payload
             // item; the loop bound counts only payload.
@@ -80,7 +85,11 @@ async fn cap_zero_rendezvous_loses_nothing() {
 #[tokio::test]
 async fn recv_future_cancellation_loses_nothing() {
     const N: u32 = 500;
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(64).with_aging_cap(4));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(64).with_control_aging(NonZeroUsize::new(4).unwrap()));
     let producer = tokio::spawn(async move {
         for i in 0..N {
             ctl.send(i).unwrap();
@@ -103,7 +112,7 @@ async fn recv_future_cancellation_loses_nothing() {
             biased;
             x = rx.recv() => match x {
                 Some(Received::Control(c)) => got_c.push(c),
-                Some(Received::User(u)) => got_u.push(u),
+                Some(Received::User { item: u, .. }) => got_u.push(u),
                 // End-marker: possible once the producer's senders drop with
                 // the ring drained; not a payload item.
                 Some(Received::UserLaneClosed) => {}
@@ -132,7 +141,11 @@ async fn recv_future_cancellation_loses_nothing() {
 
 #[tokio::test]
 async fn drain_teardown_race_releases_blocked_sender_with_payload() {
-    let (ctl, usr, rx) = channel::<u32, u32>(Config::new(2));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, u32>(Config::new(2));
     usr.send(10).await.unwrap();
     usr.send(11).await.unwrap(); // lane now full
     let blocked = tokio::spawn({
@@ -152,7 +165,7 @@ async fn drain_teardown_race_releases_blocked_sender_with_payload() {
 
     let drained = rx.drain();
     assert_eq!(
-        drained.user,
+        drained.normal,
         vec![10, 11],
         "drain must return queued users, FIFO"
     );
@@ -171,7 +184,11 @@ async fn drain_teardown_race_releases_blocked_sender_with_payload() {
 
 #[tokio::test]
 async fn default_config_is_pure_strict_priority() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(64));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(64));
     for i in 0..64u32 {
         usr.try_send(i).unwrap();
     }
@@ -193,7 +210,7 @@ async fn default_config_is_pure_strict_priority() {
                      aging must stay OFF by default (the P1 oracle depends on it)"
                 );
             }
-            Received::User(_) => saw_user = true,
+            Received::User { .. } => saw_user = true,
             // End-marker: fires after the last user item, so it cannot
             // disturb the strict-priority assertion above.
             Received::UserLaneClosed => {}
@@ -204,7 +221,11 @@ async fn default_config_is_pure_strict_priority() {
 
 #[tokio::test]
 async fn closed_empty_recv_returns_none_repeatedly() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(1));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(1));
     drop(ctl);
     drop(usr);
     // Since the lane-lifecycle addition the one-shot end-marker comes FIRST

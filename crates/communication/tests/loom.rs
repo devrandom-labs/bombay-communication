@@ -22,7 +22,9 @@
 //! counter protocol itself:
 //! upgrade-vs-last-drop linearizability and marker ordering (F), a blocked
 //! anchor send holding liveness until its item lands (G), and the RAII
-//! release of an upgrade dropped without delivery (H). The control block
+//! release of an upgrade dropped without delivery (H). The two-ring models
+//! check that one teardown cut covers both user rings and that a producer
+//! parked on the high ring is released before the consumer parks. The control block
 //! size is 2 slots under loom so tiny models cross block boundaries
 //! (linking, hint advance, consumer reclamation).
 //!
@@ -37,13 +39,23 @@
 //! -- --test-threads=1`.
 #![cfg(loom)]
 
-use communication::{Config, Received, TrySendError, channel, mailbox_channel};
+use communication::{
+    Channel, Config, HighLane, Mailbox, Received, TrySendError, UserPriority, channel,
+    mailbox_channel,
+};
 use loom::sync::atomic::Ordering;
+use std::num::NonZeroUsize;
+
+const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("2 is not zero");
 
 #[test]
 fn consumer_receives_publication_before_sender_retirement() {
     loom::model(|| {
-        let (control, user, mut receiver) = channel::<u32, Box<u32>>(Config::new(2));
+        let Channel {
+            control,
+            user,
+            consumer: mut receiver,
+        } = channel::<u32, Box<u32>>(Config::new(2));
         let sending = user.clone();
         let original = Box::new(37);
         let original_address = original.as_ref() as *const u32 as usize;
@@ -53,7 +65,7 @@ fn consumer_receives_publication_before_sender_retirement() {
         });
 
         let received = receiver.recv_blocking();
-        let Some(Received::User(message)) = received else {
+        let Some(Received::User { item: message, .. }) = received else {
             panic!("the retained owners admit exactly the original user message");
         };
         let received_address = message.as_ref() as *const u32 as usize;
@@ -71,7 +83,11 @@ fn user_backpressure_wakeup() {
     // consumer pops; the consumer's strided and pre-park releases must
     // wake it. Asserts termination, no loss, no duplication, FIFO.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         drop(ctl); // close the control lane: `None` requires BOTH lanes closed
         usr.try_send(0).expect("ring empty");
         usr.try_send(1).expect("capacity 2");
@@ -82,7 +98,7 @@ fn user_backpressure_wakeup() {
         let mut legs = 0u32;
         while let Some(item) = rx.recv_blocking() {
             match item {
-                Received::User(u) => got.push(u),
+                Received::User { item: u, .. } => got.push(u),
                 Received::Control(_) => unreachable!("no control traffic"),
                 // End-marker: fires once the producer thread's `usr` drops
                 // with the ring drained — exactly once.
@@ -103,7 +119,11 @@ fn consumer_wakeup_and_control_chain() {
     // lane; the parked consumer must be woken for every push and for the
     // final close.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         drop(usr); // close the user lane: `None` requires BOTH lanes closed
         let ctl2 = ctl.clone();
         let p1 = loom::thread::spawn(move || {
@@ -119,7 +139,7 @@ fn consumer_wakeup_and_control_chain() {
         while let Some(item) = rx.recv_blocking() {
             match item {
                 Received::Control(c) => got.push(c),
-                Received::User(_) => unreachable!("no user traffic"),
+                Received::User { .. } => unreachable!("no user traffic"),
                 // End-marker: the user lane was closed from the start, so it
                 // fires once the control backlog drains — exactly once.
                 Received::UserLaneClosed => legs += 1,
@@ -145,7 +165,11 @@ fn teardown_releases_parked_producer() {
     // assertion is the Ok-prefix/Err-suffix rule with payload identity,
     // and the discriminating no-pop shape lives in model J.
     loom::model(|| {
-        let (_ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: _ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         let producer = loom::thread::spawn(move || {
             let mut results = Vec::new();
             for i in 0..3u32 {
@@ -194,7 +218,11 @@ fn teardown_returns_unlinearized_payloads() {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let (_ctl, usr, rx) = channel::<u32, Counted>(Config::new(2));
+        let Channel {
+            control: _ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<u32, Counted>(Config::new(2));
         let producer = loom::thread::spawn({
             let drops = drops.clone();
             move || {
@@ -238,7 +266,11 @@ fn teardown_releases_multiple_producers_with_their_payloads() {
                 self.1.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let (_ctl, usr, rx) = channel::<u32, Counted>(Config::new(2));
+        let Channel {
+            control: _ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<u32, Counted>(Config::new(2));
         usr.try_send(Counted(1, drops.clone())).expect("ring empty");
         usr.try_send(Counted(2, drops.clone())).expect("capacity 2");
         let p1 = loom::thread::spawn({
@@ -278,7 +310,11 @@ fn user_lane_closed_leg_latch_and_wake() {
     // while control lives, never a hang. loom fails any schedule that
     // deadlocks, so termination IS the no-lost-wakeup assertion.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         let dropper = loom::thread::spawn(move || drop(usr));
         match rx.recv_blocking() {
             Some(Received::UserLaneClosed) => {}
@@ -308,7 +344,11 @@ fn recv_control_parking_preserves_user_lane() {
     // fails a deadlock), control FIFO, and the user lane observed untouched
     // afterwards.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         usr.try_send(0).expect("ring empty");
         usr.try_send(1).expect("capacity 2");
         let parked_producer = loom::thread::spawn(move || {
@@ -329,7 +369,7 @@ fn recv_control_parking_preserves_user_lane() {
         let mut legs = 0u32;
         while let Some(item) = rx.recv_blocking() {
             match item {
-                Received::User(u) => got.push(u),
+                Received::User { item: u, .. } => got.push(u),
                 Received::UserLaneClosed => legs += 1,
                 Received::Control(_) => unreachable!("control lane drained"),
             }
@@ -356,7 +396,11 @@ fn anchor_upgrade_vs_last_drop() {
     // this is the probe that kills load-then-increment, unconditional
     // increment, and decrement-before-publication variants.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         let anchor = usr.anchor();
         let dropper = loom::thread::spawn(move || drop(usr));
         let upgrader = loom::thread::spawn(move || match anchor.upgrade() {
@@ -370,7 +414,7 @@ fn anchor_upgrade_vs_last_drop() {
         let mut marker_seen = false;
         while let Some(item) = rx.recv_blocking() {
             match item {
-                Received::User(u) => {
+                Received::User { item: u, .. } => {
                     assert!(
                         !marker_seen,
                         "user item after UserLaneClosed — marker ordering broken"
@@ -407,7 +451,11 @@ fn anchor_blocked_send_holds_liveness() {
     // A leaked (permanent) increment would leave the lane open forever —
     // the drain parks and loom fails the model on the deadlock.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         let anchor = usr.anchor();
         usr.try_send(0).expect("ring empty");
         usr.try_send(1).expect("capacity 2");
@@ -427,7 +475,7 @@ fn anchor_blocked_send_holds_liveness() {
         let mut marker_seen = false;
         while let Some(item) = rx.recv_blocking() {
             match item {
-                Received::User(u) => {
+                Received::User { item: u, .. } => {
                     assert!(
                         !marker_seen,
                         "user item after UserLaneClosed — marker ordering broken"
@@ -462,7 +510,11 @@ fn anchor_upgrade_then_drop_releases_liveness() {
     // or the last drop wins, the lane must still close and the end-marker
     // must fire exactly once. A permanent increment deadlocks the drain.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         let anchor = usr.anchor();
         let upgrader = loom::thread::spawn(move || {
             // The upgrade may legitimately lose to the drop; if it wins,
@@ -478,7 +530,7 @@ fn anchor_upgrade_then_drop_releases_liveness() {
         let mut legs = 0u32;
         while let Some(item) = rx.recv_blocking() {
             match item {
-                Received::User(_) => unreachable!("no user traffic"),
+                Received::User { .. } => unreachable!("no user traffic"),
                 Received::UserLaneClosed => legs += 1,
                 Received::Control(_) => unreachable!("no control traffic"),
             }
@@ -499,7 +551,11 @@ fn anchor_release_before_publish_marker_ordering() {
     // decrement-before-publication variant fires the marker in the
     // release→publish window and fails this model with one preemption.
     loom::model(|| {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(2));
         let anchor = usr.anchor();
         let fused = loom::thread::spawn(move || {
             let sender = anchor.upgrade().expect("sender is live");
@@ -514,7 +570,7 @@ fn anchor_release_before_publish_marker_ordering() {
         let mut marker_seen = false;
         while let Some(item) = rx.recv_blocking() {
             match item {
-                Received::User(u) => {
+                Received::User { item: u, .. } => {
                     assert!(
                         !marker_seen,
                         "user item after UserLaneClosed — marker ordering broken"
@@ -534,7 +590,12 @@ fn anchor_release_before_publish_marker_ordering() {
 #[test]
 fn mailbox_close_racing_acquisition_preserves_exact_stream() {
     loom::model(|| {
-        let (control, owner, mailbox, mut receiver) = mailbox_channel::<(), u32>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), u32>(Config::new(2));
         let stale = mailbox.clone();
         let delivery = loom::thread::spawn(move || mailbox.try_send(11));
         owner.close_admission();
@@ -551,7 +612,13 @@ fn mailbox_close_racing_acquisition_preserves_exact_stream() {
             trace.push(event);
         }
         let expected = match raced {
-            Ok(()) => vec![Received::User(11), Received::UserLaneClosed],
+            Ok(()) => vec![
+                Received::User {
+                    priority: UserPriority::Normal,
+                    item: 11,
+                },
+                Received::UserLaneClosed,
+            ],
             Err(TrySendError::Closed(payload)) => {
                 assert_eq!(payload, 11);
                 vec![Received::UserLaneClosed]
@@ -579,7 +646,11 @@ fn drain_cut_user_reserved_a_committed_b_conserves_originals() {
             }
         }
 
-        let (ctl, usr, rx) = channel::<(), Box<Counted>>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<(), Box<Counted>>(Config::new(2));
         drop(ctl);
         let usr_a = usr.clone();
         let usr_b = usr;
@@ -597,7 +668,7 @@ fn drain_cut_user_reserved_a_committed_b_conserves_originals() {
         let res_b = p_b.join().unwrap();
 
         let drained_pairs: Vec<(u32, usize)> = drained
-            .user
+            .normal
             .iter()
             .map(|b| (b.0, std::ptr::from_ref(b.as_ref()) as usize))
             .collect();
@@ -657,7 +728,11 @@ fn drain_cut_control_across_block_boundary_conserves_originals() {
             }
         }
 
-        let (ctl, usr, rx) = channel::<Box<Counted>, ()>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<Box<Counted>, ()>(Config::new(2));
         drop(usr);
         let seed = Box::new(Counted(1, drops.clone()));
         let seed_addr = std::ptr::from_ref(seed.as_ref()) as usize;
@@ -741,7 +816,11 @@ fn drop_cut_control_across_block_boundary_drops_every_payload_once() {
             }
         }
 
-        let (ctl, usr, rx) = channel::<Box<Counted>, ()>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<Box<Counted>, ()>(Config::new(2));
         drop(usr);
         ctl.send(Box::new(Counted(1, drops.clone())))
             .expect("consumer alive");
@@ -775,7 +854,7 @@ fn drop_cut_control_across_block_boundary_drops_every_payload_once() {
 
 #[test]
 fn drop_cut_user_reserved_a_committed_b_drops_every_payload_once() {
-    // Exercises the non-drain `drop(rx)` path (`cut_user_in_place` + `UserLane::drop`)
+    // Exercises the non-drain `drop(rx)` path (`Ring::cut_in_place` + `Ring::drop`)
     // on the user lane with drop-counted payloads.
     loom::model(|| {
         let drops = loom::sync::Arc::new(loom::sync::atomic::AtomicUsize::new(0));
@@ -787,7 +866,11 @@ fn drop_cut_user_reserved_a_committed_b_drops_every_payload_once() {
             }
         }
 
-        let (ctl, usr, rx) = channel::<(), Box<Counted>>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<(), Box<Counted>>(Config::new(2));
         drop(ctl);
         let usr_a = usr.clone();
         let usr_b = usr;
@@ -826,7 +909,11 @@ fn drain_cut_cross_lane_closed_observation_never_precedes_other_lane_publish() {
     // send observes `ControlClosed`, no subsequent user `try_send` can ever
     // publish into `Drained.user` (and symmetrically for user -> control).
     loom::model(|| {
-        let (ctl, usr, rx) = channel::<u32, u32>(Config::new(2));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: rx,
+        } = channel::<u32, u32>(Config::new(2));
         let ctl_p = ctl.clone();
         let usr_p = usr.clone();
 
@@ -865,9 +952,104 @@ fn drain_cut_cross_lane_closed_observation_never_precedes_other_lane_publish() {
             Err(other) => panic!("unexpected payload: {other:?}"),
         }
         match u3 {
-            Ok(()) => assert_eq!(drained.user, [3]),
-            Err(TrySendError::Closed(3)) => assert!(drained.user.is_empty()),
+            Ok(()) => assert_eq!(drained.normal, [3]),
+            Err(TrySendError::Closed(3)) => assert!(drained.normal.is_empty()),
             Err(other) => panic!("unexpected user error: {other:?}"),
         }
+    });
+}
+
+#[test]
+fn two_ring_teardown_cut_is_linearizable() {
+    // One shared teardown cut covers both user rings: every acknowledged send
+    // is in `Drained` on its own lane, every losing send gets its original
+    // back, and once a send on one ring observed `Closed`, no later send on
+    // the other ring can publish. Sealing the rings under separate locks
+    // breaks the last property.
+    loom::model(|| {
+        let Channel {
+            control,
+            user: normal,
+            consumer,
+        } = channel::<(), Box<u32>>(Config::new(2).with_high_lane(HighLane::new(TWO)));
+        drop(control);
+        let high = normal.high().expect("the high lane is provisioned");
+        let normal_after_high = normal.clone();
+        let high_after_normal = high.clone();
+
+        let high_first = loom::thread::spawn(move || {
+            let original = Box::new(1);
+            let address = std::ptr::from_ref(original.as_ref()) as usize;
+            match high.try_send(original) {
+                Ok(()) => true,
+                Err(TrySendError::Closed(returned)) => {
+                    assert_eq!(*returned, 1);
+                    assert_eq!(std::ptr::from_ref(returned.as_ref()) as usize, address);
+                    assert!(matches!(
+                        normal_after_high.try_send(Box::new(2)),
+                        Err(TrySendError::Closed(item)) if *item == 2
+                    ));
+                    false
+                }
+                Err(TrySendError::Full(_)) => panic!("an empty high ring reported Full"),
+            }
+        });
+        let normal_first = loom::thread::spawn(move || {
+            let original = Box::new(3);
+            let address = std::ptr::from_ref(original.as_ref()) as usize;
+            match normal.try_send(original) {
+                Ok(()) => true,
+                Err(TrySendError::Closed(returned)) => {
+                    assert_eq!(*returned, 3);
+                    assert_eq!(std::ptr::from_ref(returned.as_ref()) as usize, address);
+                    assert!(matches!(
+                        high_after_normal.try_send(Box::new(4)),
+                        Err(TrySendError::Closed(item)) if *item == 4
+                    ));
+                    false
+                }
+                Err(TrySendError::Full(_)) => panic!("an empty normal ring reported Full"),
+            }
+        });
+
+        let drained = consumer.drain();
+        let high_acknowledged = high_first.join().unwrap();
+        let normal_acknowledged = normal_first.join().unwrap();
+        let expected_high = high_acknowledged.then(|| Box::new(1));
+        let expected_normal = normal_acknowledged.then(|| Box::new(3));
+        assert_eq!(drained.high, Vec::from_iter(expected_high));
+        assert_eq!(drained.normal, Vec::from_iter(expected_normal));
+    });
+}
+
+#[test]
+fn parked_high_producer_is_released_when_high_ring_pops() {
+    // Ticket 0 of the high ring is consumed first, then tickets 1 and 2 drain
+    // the full high ring while a producer is parked on it. loom fails any
+    // schedule in which both threads are parked.
+    loom::model(|| {
+        let Channel {
+            control: _control,
+            user,
+            mut consumer,
+        } = channel::<(), u32>(Config::new(2).with_high_lane(HighLane::new(TWO)));
+        let high = user.high().expect("the high lane is provisioned");
+        let high_item = |item| {
+            Some(Received::User {
+                priority: UserPriority::High,
+                item,
+            })
+        };
+        high.try_send(0).expect("ring empty");
+        assert_eq!(consumer.recv_blocking(), high_item(0));
+        high.try_send(1).expect("one slot used");
+        high.try_send(2).expect("capacity 2");
+        let producer = loom::thread::spawn(move || {
+            high.send_blocking(3).expect("the consumer is alive");
+        });
+        for item in 1..=3 {
+            assert_eq!(consumer.recv_blocking(), high_item(item));
+        }
+        producer.join().unwrap();
     });
 }
