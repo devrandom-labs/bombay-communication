@@ -1763,6 +1763,7 @@ impl<U> MailboxOwner<U> {
 }
 
 impl<U> Drop for MailboxOwner<U> {
+    #[inline(never)]
     fn drop(&mut self) {
         let retired_admission = {
             let mut admission = self.admission.lock().expect("mailbox admission poisoned");
@@ -2278,10 +2279,16 @@ impl IsolatedWakes {
         Self { first_panic: None }
     }
 
+    #[inline(never)]
     fn run(&mut self, wake: impl FnOnce()) {
-        let Err(payload) = catch_unwind(AssertUnwindSafe(wake)) else {
-            return;
-        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(wake)) {
+            self.record_panic(payload);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_panic(&mut self, payload: Box<dyn Any + Send>) {
         if self.first_panic.is_none() {
             self.first_panic = Some(payload);
         } else if let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
@@ -2291,6 +2298,8 @@ impl IsolatedWakes {
     }
 
     /// Continue the first panic, if any wake call panicked.
+    #[cold]
+    #[inline(never)]
     fn propagate(self) {
         if let Some(payload) = self.first_panic {
             resume_unwind(payload);
@@ -2738,6 +2747,7 @@ impl<C, U> Consumer<C, U> {
         }
     }
 
+    #[inline(never)]
     fn notify_teardown(&self) {
         let mut wakes = IsolatedWakes::new();
         for ring in self.usr.rings() {
