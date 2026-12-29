@@ -65,7 +65,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bombay-communication"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bombay-communication-testkit",
  "criterion",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-communication-perf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bombay-communication",
  "tokio",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-communication-reference"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bombay-communication-testkit",
  "flume",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-communication-testkit"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "borsh"
