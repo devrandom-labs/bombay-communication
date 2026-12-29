@@ -19,16 +19,17 @@ protocol without moving the caller's payload into the pending future:
   cannot duplicate or recover an already published message.
 
 `Consumer::drain(self) -> Drained<C, U>` (and `Consumer::drop`) establishes one
-shared linearizable teardown cut across both lanes. Their ticket counters are
+shared linearizable teardown cut across the control lane and every provisioned
+user lane. `Drained` holds one FIFO vector per lane. Their ticket counters are
 64-bit on every target (`TAIL_CLOSED = 1u64 << 63`, `MAX_TICKETS = 1u64 << 62`),
 using `portable-atomic`'s fallback where native 64-bit atomics are unavailable.
 
 - Under the cold `Core::teardown_cut` leaf gate, ticket reservation is sealed on
-  both lanes and every already-reserved unread slot up to each cutoff is
+  every lane and every already-reserved unread slot up to each cutoff is
   finalized in place via compare-and-swap to either published or cancelled
   before `consumer_gone` becomes observable to any caller and before waiters are
   notified or published items are collected in lane FIFO order. Once any caller
-  observes consumer closure, publication on both lanes is closed.
+  observes consumer closure, publication on every lane is closed.
 - A `UserSender`, `UserAnchor`, `MailboxRef`, or direct `ControlSender::send`
   that loses at the cut recovers and returns its exact original payload without
   requiring arbitrary future polls by parked send callers.

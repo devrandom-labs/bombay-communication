@@ -11,8 +11,9 @@
 //! SCORE=<min(direct, anchor, drain) / control_latency_ns>
 //! ```
 //!
-//! plus two informational lines EXCLUDED from the scalar score:
-//! `ANCHOR_CONTENTION_OPS` (8 producer anchors racing one consumer through a
+//! plus three informational lines EXCLUDED from the scalar score:
+//! `HIGH_LANE_THROUGHPUT_OPS` (the direct workload with user items split across
+//! a provisioned high lane and the normal lane), `ANCHOR_CONTENTION_OPS` (8 producer anchors racing one consumer through a
 //! small ring) and `CLOSE_RACE_UPGRADE_OK` (fraction of upgrades that won a
 //! racing last-sender drop — inherently timing-dependent, reported separately
 //! per the card).
@@ -23,11 +24,15 @@
 //! internal mechanism (lock-free, ring, eventcount, …) is measured on the same
 //! footing as the baseline.
 
-use communication::{Config, Received, channel};
+use communication::{Channel, Config, HighLane, Received, channel};
 use std::hint::black_box;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Barrier;
+
+const CONTROL_AGING: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 is not zero");
+const HIGH_AGING: NonZeroUsize = NonZeroUsize::new(8).expect("8 is not zero");
 
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -40,6 +45,7 @@ fn main() {
 
     let direct = rt.block_on(throughput_ops_per_sec());
     let anchor = rt.block_on(anchor_throughput_ops_per_sec());
+    let high_lane = rt.block_on(high_lane_throughput_ops_per_sec());
     let overhead_ns = anchor_overhead_ns();
     let contention = rt.block_on(anchor_contention_ops_per_sec());
     let latency_ns = rt.block_on(control_latency_ns());
@@ -53,6 +59,7 @@ fn main() {
     println!("CONTROL_LATENCY_NS={latency_ns:.2}");
     println!("DRAIN_THROUGHPUT_OPS={drain:.0}");
     println!("SCORE={score:.6}");
+    println!("HIGH_LANE_THROUGHPUT_OPS={high_lane:.0}");
     println!("ANCHOR_CONTENTION_OPS={contention:.0}");
     println!("CLOSE_RACE_UPGRADE_OK={close_ok:.6}");
 }
@@ -62,8 +69,11 @@ fn main() {
 /// full hot path of the black box.
 async fn throughput_ops_per_sec() -> f64 {
     const K: u32 = 100_000;
-    let (ctl, usr, mut rx) =
-        channel::<u32, u32>(Config::new((2 * K) as usize).with_aging_cap(1024));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new((2 * K) as usize).with_control_aging(CONTROL_AGING));
 
     let start = Instant::now();
     for i in 0..K {
@@ -84,13 +94,52 @@ async fn throughput_ops_per_sec() -> f64 {
     }
 }
 
+/// The direct shape with a high lane provisioned: K control + K user items,
+/// the user items alternating between the high and the normal lane.
+async fn high_lane_throughput_ops_per_sec() -> f64 {
+    const K: u32 = 100_000;
+    const HIGH_CAPACITY: NonZeroUsize =
+        NonZeroUsize::new(K as usize).expect("the high lane holds K items");
+    let Channel {
+        control,
+        user,
+        mut consumer,
+    } = channel::<u32, u32>(
+        Config::new(K as usize)
+            .with_control_aging(CONTROL_AGING)
+            .with_high_lane(HighLane::new(HIGH_CAPACITY).with_aging(HIGH_AGING)),
+    );
+    let high = user.high().expect("the high lane is provisioned");
+
+    let start = Instant::now();
+    for i in 0..K {
+        control.send(i).expect("control open");
+        let lane = if i % 2 == 0 { &high } else { &user };
+        lane.try_send(i).expect("user capacity");
+    }
+    drop((control, user, high));
+    let mut n: u64 = 0;
+    while let Some(x) = consumer.recv().await {
+        black_box(&x);
+        n += 1;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    #[allow(clippy::cast_precision_loss)]
+    {
+        n as f64 / elapsed
+    }
+}
+
 /// The same shape through the address-table endpoint: every user enqueue is
 /// an `anchor.try_send` (which upgrades to a temporary live sender first).
 /// The address-table wiring keeps this exact ratio — one anchor per actor.
 async fn anchor_throughput_ops_per_sec() -> f64 {
     const K: u32 = 100_000;
-    let (ctl, usr, mut rx) =
-        channel::<u32, u32>(Config::new((2 * K) as usize).with_aging_cap(1024));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new((2 * K) as usize).with_control_aging(CONTROL_AGING));
     let anchor = usr.anchor();
 
     let start = Instant::now();
@@ -118,7 +167,11 @@ async fn anchor_throughput_ops_per_sec() -> f64 {
 /// Synchronous, so it runs outside the runtime.
 fn anchor_overhead_ns() -> f64 {
     const K: u32 = 500_000;
-    let (_ctl, usr, _rx) = channel::<u32, u32>(Config::new((2 * K) as usize));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: _rx,
+    } = channel::<u32, u32>(Config::new((2 * K) as usize));
 
     let t0 = Instant::now();
     for i in 0..K {
@@ -143,7 +196,11 @@ async fn anchor_contention_ops_per_sec() -> f64 {
     const K: u32 = 25_000;
     const PRODUCERS: usize = 8;
     const RING: usize = 128;
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(RING).with_aging_cap(1024));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(RING).with_control_aging(CONTROL_AGING));
     let anchor = Arc::new(usr.anchor());
     // The counting sender stays ALIVE during contention (the address-table
     // shape: the address endpoint anchors alongside the initial owner); it
@@ -188,7 +245,7 @@ async fn anchor_contention_ops_per_sec() -> f64 {
         tokio::select! {
             _ = &mut done_rx => break,
             x = rx.recv() => match x {
-                Some(Received::User(_)) => {
+                Some(Received::User { .. }) => {
                     black_box(&x);
                     n += 1;
                 }
@@ -200,7 +257,7 @@ async fn anchor_contention_ops_per_sec() -> f64 {
     drop(usr); // close the user lane
     while let Some(x) = rx.recv().await {
         match x {
-            Received::User(_) => {
+            Received::User { .. } => {
                 black_box(&x);
                 n += 1;
             }
@@ -228,7 +285,11 @@ async fn control_latency_ns() -> f64 {
 
     let mut total_ns: u128 = 0;
     for _ in 0..REPS {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(DEPTH).with_aging_cap(1024));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(DEPTH).with_control_aging(CONTROL_AGING));
         for i in 0..DEPTH {
             #[allow(clippy::cast_possible_truncation)]
             usr.try_send(i as u32).expect("user capacity");
@@ -256,8 +317,11 @@ async fn control_latency_ns() -> f64 {
 async fn drain_throughput_ops_per_sec() -> f64 {
     const U: u32 = 90_000;
     const C: u32 = 10_000;
-    let (ctl, usr, mut rx) =
-        channel::<u32, u32>(Config::new((U + C) as usize).with_aging_cap(1024));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new((U + C) as usize).with_control_aging(CONTROL_AGING));
 
     let start = Instant::now();
     for i in 0..U {
@@ -296,7 +360,11 @@ fn close_race_upgrade_ok_fraction() -> f64 {
     rt.block_on(async {
         let mut ok: u32 = 0;
         for _ in 0..ROUNDS {
-            let (_ctl, usr, _rx) = channel::<u32, u32>(Config::new(4));
+            let Channel {
+                control: _ctl,
+                user: usr,
+                consumer: _rx,
+            } = channel::<u32, u32>(Config::new(4));
             let anchor = usr.anchor();
             let b = Arc::new(Barrier::new(2));
             let b2 = b.clone();

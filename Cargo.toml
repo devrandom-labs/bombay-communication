@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99.0"
 license = "MIT OR Apache-2.0"
@@ -20,14 +20,14 @@ homepage = "https://devrandom-labs.github.io/bombay-communication/"
 communication = { package = "bombay-communication", path = "crates/communication" }
 communication-reference = { package = "bombay-communication-reference", path = "crates/communication-reference" }
 communication-testkit = { package = "bombay-communication-testkit", path = "crates/communication-testkit" }
-criterion = { version = "0.8", features = ["async_tokio"] }
-flume = "0.12"
-loom = "0.7"
-parking_lot = "0.12"
-portable-atomic = { version = "1", features = ["fallback"] }
-proptest = "1.11"
-thiserror = "2.0"
-tokio = { version = "1.47", default-features = false }
+criterion = { version = "0.8.2", features = ["async_tokio"] }
+flume = "0.12.0"
+loom = "0.7.3"
+parking_lot = "0.13.0"
+portable-atomic = { version = "1.15.0", features = ["fallback"] }
+proptest = "1.12.0"
+thiserror = "2.0.24"
+tokio = { version = "1.55.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

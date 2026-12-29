@@ -4,7 +4,8 @@
 //! allocation or deallocation behavior.
 
 use communication::{
-    Capacity, Config, Consumer, MailboxRef, Received, RetainedSend, mailbox_channel,
+    Capacity, Config, Consumer, Mailbox, MailboxRef, Received, RetainedSend, UserPriority,
+    mailbox_channel,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::{Future, poll_fn};
@@ -43,7 +44,13 @@ async fn capacity_round(mailbox: &MailboxRef<u32>, receiver: &mut Consumer<(), u
     assert_eq!(initial, Poll::Pending);
     for _ in 0..2 {
         let delivered = receiver.recv().await;
-        assert_eq!(delivered, Some(Received::User(7)));
+        assert_eq!(
+            delivered,
+            Some(Received::User {
+                priority: UserPriority::Normal,
+                item: 7
+            })
+        );
     }
     let available = capacity.await;
     assert_eq!(available, Capacity::Available);
@@ -64,20 +71,43 @@ fn mailbox_delivery_and_rejection_allocate_nothing_after_construction() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (control, owner, mailbox, mut receiver) = mailbox_channel::<(), u32>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<(), u32>(Config::new(2));
         mailbox.try_send(0).unwrap();
         let warmup = receiver.recv().await;
-        assert_eq!(warmup, Some(Received::User(0)));
+        assert_eq!(
+            warmup,
+            Some(Received::User {
+                priority: UserPriority::Normal,
+                item: 0
+            })
+        );
         capacity_round(&mailbox, &mut receiver).await;
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         for value in 1..=4096 {
             mailbox.try_send(value).unwrap();
             let delivered = receiver.recv().await;
-            assert_eq!(delivered, Some(Received::User(value)));
+            assert_eq!(
+                delivered,
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: value
+                })
+            );
             capacity_round(&mailbox, &mut receiver).await;
             mailbox.send(value).await.unwrap();
             let delivered = receiver.recv().await;
-            assert_eq!(delivered, Some(Received::User(value)));
+            assert_eq!(
+                delivered,
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: value
+                })
+            );
             let mut empty = None;
             assert_eq!(mailbox.send_retained(&mut empty).await, RetainedSend::Empty);
             let mut retained = Some(value);
@@ -87,7 +117,13 @@ fn mailbox_delivery_and_rejection_allocate_nothing_after_construction() {
             );
             assert!(retained.is_none());
             let delivered = receiver.recv().await;
-            assert_eq!(delivered, Some(Received::User(value)));
+            assert_eq!(
+                delivered,
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: value
+                })
+            );
         }
         owner.close_admission();
         let rejected = mailbox.send(4097).await.unwrap_err();

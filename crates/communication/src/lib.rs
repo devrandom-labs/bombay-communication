@@ -1,25 +1,28 @@
-//! Two-lane priority merge (bombay card #225) — a ring + control-sideband design.
+//! Control-first priority merge (bombay card #225) — a ring + control-sideband design.
 //!
-//! Merge a **control** lane and a **user** lane into one [`Consumer`] so that
-//! control signals are served ahead of a user backlog, while keeping FIFO
-//! per lane, no loss, no lost wakeups, a clean teardown drain, a zero-alloc
-//! steady-state send, and no user starvation under a control flood.
+//! Merge a **control** lane and up to two **user** lanes ([`UserPriority`])
+//! into one [`Consumer`] so that control signals are served ahead of a user
+//! backlog, while keeping FIFO per lane, no loss, no lost wakeups, a clean
+//! teardown drain, a zero-alloc steady-state send, and bounded user waits
+//! under a control flood.
 //!
 //! # Mechanism
 //!
-//! - **User lane** — a preallocated bounded Vyukov MPSC ring (power-of-two
-//!   slots, one sequence atomic per slot, claim via a single `fetch_add`).
-//!   Backpressure lives IN the ring: a producer that finds the head slot
-//!   occupied parks on a `send_notify` eventcount and is woken one-per-pop by
-//!   the consumer. A steady-state `try_send` is a handful of atomics and
-//!   never allocates (P7).
+//! - **User lanes** — one preallocated bounded Vyukov MPSC ring per
+//!   provisioned [`UserPriority`] (power-of-two slots, one sequence atomic per
+//!   slot, claim via a single compare-exchange). Backpressure lives IN the
+//!   ring: a producer that finds the head slot occupied parks on that ring's
+//!   `send_notify` eventcount and is counted in `parked_senders`. Every pop
+//!   that finds the count nonzero wakes one parked producer, so each freed
+//!   slot is offered to a waiter whether or not the consumer pops again. A
+//!   steady-state `try_send` is a handful of atomics and never allocates (P7).
 //! - **Control lane** — an unbounded lock-free MPSC chain of single-use
-//!   64-slot blocks: producers claim a global ticket with one `fetch_add`
+//!   64-slot blocks: producers claim a global ticket with one compare-exchange
 //!   and publish into their slot; the single consumer pops in ticket order.
 //!   Consumed blocks are reclaimed by the consumer once no producer can
 //!   hold a block hint into them (an `in_flight` registration brackets each
 //!   push's hint window), so the lane does not leak (P8). Control never
-//!   shares the user ring, so a full ring can never delay it.
+//!   shares a user ring, so a full ring can never delay it.
 //! - **Wakeup** — one shared [`tokio::sync::Notify`]. Every publication
 //!   calls `notify_one`, waking a registration or storing one permit.
 //!   The consumer registers before rechecking the lanes, then awaits that
@@ -27,12 +30,31 @@
 //!   A synchronous notifier models consumer registration and permits under
 //!   `cfg(loom)` (`tests/loom.rs`).
 //!
-//! The public API below is FIXED — the property suite in `communication-testkit`
-//! depends on these exact names and signatures.
+//! # Fairness
+//!
+//! Let `k` be the control aging cap ([`Config::with_control_aging`]) and `h`
+//! the high-lane aging cap ([`HighLane::with_aging`]). A dequeue is one
+//! `Some(_)` returned by [`Consumer::recv`].
+//!
+//! - Any `k + 1` consecutive dequeues with a user item waiting serve a user item.
+//! - Any `(k + 1)(h + 1)` consecutive dequeues with a [`UserPriority::Normal`]
+//!   item waiting serve a `Normal` item.
+//! - Any `2(k + 1)` consecutive dequeues with a [`UserPriority::High`] item
+//!   waiting serve a `High` item.
+//! - In control debt ([`ControlDebt`]) the same bounds hold with `k` replaced
+//!   by `max(k, d)`, where `d` is the debt aging cap. Debt never suspends aging.
+//!
+//! Without a cap the lane above it strictly outranks the lane below it.
+//!
+//! The property suite in `communication-testkit` pins the public API below; a
+//! change to these names or signatures is a coordinated change to both crates.
 
-use std::cmp::Ordering as TicketOrder;
-use std::fmt;
-use std::mem::{MaybeUninit, replace};
+use std::any::Any;
+use std::iter::once;
+use std::mem::{MaybeUninit, forget, replace};
+use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+#[cfg(any(test, not(loom)))]
 use std::task::Poll;
 
 #[cfg(all(not(loom), not(target_has_atomic = "64")))]
@@ -118,11 +140,13 @@ mod sync_notify {
             self.cv.notify_all();
         }
 
+        #[cfg(test)]
         pub(super) fn broadcast_generation(&self) -> usize {
             self.state.lock().unwrap().broadcast_generation
         }
 
         /// Capacity observers do not consume the old producers' wake credits.
+        #[cfg(test)]
         pub(super) fn wait_for_broadcast(&self, generation: usize) {
             let mut g = self.state.lock().unwrap();
             while g.broadcast_generation == generation {
@@ -158,15 +182,80 @@ mod sync_notify {
 #[cfg(loom)]
 use sync_notify::Notify;
 
+/// Which user lane an item travels on. Control always outranks both.
+///
+/// FIFO holds per sender **per lane**. Two items from one sender on different
+/// lanes can be received in either order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UserPriority {
+    /// Served before [`Self::Normal`], subject to [`HighLane::with_aging`].
+    High,
+    /// The default lane.
+    Normal,
+}
+
+/// The optional second user ring. Its capacity and its aging cap are one
+/// value, so an aging cap cannot exist without the lane it protects against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighLane {
+    capacity: NonZeroUsize,
+    aging: Option<NonZeroUsize>,
+}
+
+impl HighLane {
+    /// A high lane holding at least `capacity` items (rounded up to a power of
+    /// two with a floor of 2, exactly as the normal ring). Without an aging
+    /// cap, [`UserPriority::High`] strictly outranks [`UserPriority::Normal`].
+    #[must_use]
+    pub const fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            aging: None,
+        }
+    }
+
+    /// Force one waiting [`UserPriority::Normal`] item through after `cap`
+    /// consecutive [`UserPriority::High`] dequeues. Control dequeues in between
+    /// do not restart the count.
+    #[must_use]
+    pub const fn with_aging(mut self, cap: NonZeroUsize) -> Self {
+        self.aging = Some(cap);
+        self
+    }
+}
+
+/// How the consumer paces user turns while the control backlog is deep.
+///
+/// Debt widens the control aging window. It never closes it, so a user item
+/// that is waiting is always served within a stated number of dequeues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlDebt {
+    depth: NonZeroUsize,
+    aging: NonZeroUsize,
+}
+
+impl ControlDebt {
+    /// In debt while at least `depth` control items are queued. In debt, one
+    /// waiting user item is forced through after `max(aging, control_aging)`
+    /// consecutive control dequeues.
+    #[must_use]
+    pub const fn new(depth: NonZeroUsize, aging: NonZeroUsize) -> Self {
+        Self { depth, aging }
+    }
+}
+
 /// Consumer configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     user_capacity: usize,
-    aging_cap: usize,
+    control_aging: Option<NonZeroUsize>,
+    control_debt: Option<ControlDebt>,
+    high: Option<HighLane>,
 }
 
 impl Config {
-    /// A config with the given bounded user-lane capacity and no aging.
+    /// A config with the given bounded normal-lane capacity, no aging and no
+    /// high lane.
     ///
     /// The capacity is a MINIMUM: the ring rounds it up to a power of two
     /// (floor 2), and the rounded size is the effective capacity.
@@ -174,32 +263,55 @@ impl Config {
     pub const fn new(user_capacity: usize) -> Self {
         Self {
             user_capacity,
-            aging_cap: 0,
+            control_aging: None,
+            control_debt: None,
+            high: None,
         }
     }
 
-    /// Force one waiting user through after `k` consecutive control dequeues.
-    /// `0` disables aging.
+    /// Force one waiting user item through after `cap` consecutive control
+    /// dequeues. Absent, control strictly outranks both user lanes.
     #[must_use]
-    pub const fn with_aging_cap(mut self, k: usize) -> Self {
-        self.aging_cap = k;
+    pub const fn with_control_aging(mut self, cap: NonZeroUsize) -> Self {
+        self.control_aging = Some(cap);
+        self
+    }
+
+    /// Widen the control aging window while the control backlog is deep.
+    /// Absent, the window never changes. It has no effect without
+    /// [`Self::with_control_aging`]: there is then no window to widen.
+    #[must_use]
+    pub const fn with_control_debt(mut self, debt: ControlDebt) -> Self {
+        self.control_debt = Some(debt);
+        self
+    }
+
+    /// Provision the high user lane.
+    #[must_use]
+    pub const fn with_high_lane(mut self, lane: HighLane) -> Self {
+        self.high = Some(lane);
         self
     }
 }
 
-/// The item handed back by [`Consumer::recv`], tagged by its lane.
+/// The item handed back by [`Consumer::recv`], tagged by the lane it was
+/// served from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Received<C, U> {
     /// A control-lane item.
     Control(C),
     /// A user-lane item.
-    User(U),
-    /// The user lane is TERMINALLY closed: every `UserSender` is gone and
-    /// the ring is drained. Delivered EXACTLY ONCE, in the user stream's
-    /// FIFO position (after the last user item), subject to the same
-    /// control-first priority and aging as a user item. Terminal by
-    /// construction: no `UserSender` source exists besides `channel()`
-    /// and `Clone`, so a zero count can never rise again.
+    User {
+        /// The lane the item was sent on.
+        priority: UserPriority,
+        /// The item.
+        item: U,
+    },
+    /// The user lanes are TERMINALLY closed: every [`UserSender`] is gone and
+    /// BOTH user rings are drained. Delivered EXACTLY ONCE, after the last user
+    /// item of either lane, subject to the same control-first priority and
+    /// aging as a user item. Terminal by construction: one sender count covers
+    /// both rings and never leaves zero.
     UserLaneClosed,
 }
 
@@ -208,8 +320,36 @@ pub enum Received<C, U> {
 pub struct Drained<C, U> {
     /// Queued control items, in FIFO order.
     pub control: Vec<C>,
-    /// Queued user items, in FIFO order.
-    pub user: Vec<U>,
+    /// Queued [`UserPriority::High`] items, in FIFO order. Empty without a
+    /// high lane.
+    pub high: Vec<U>,
+    /// Queued [`UserPriority::Normal`] items, in FIFO order.
+    pub normal: Vec<U>,
+}
+
+/// The endpoints built by [`channel`].
+pub struct Channel<C, U> {
+    /// Handle to the control lane.
+    pub control: ControlSender<C>,
+    /// Counting sender bound to [`UserPriority::Normal`]; derive the high-lane
+    /// sender with [`UserSender::high`].
+    pub user: UserSender<U>,
+    /// The single consumer of every lane.
+    pub consumer: Consumer<C, U>,
+}
+
+/// The endpoints built by [`mailbox_channel`].
+#[must_use = "dropping the mailbox owner closes user-message admission"]
+pub struct Mailbox<C, U> {
+    /// Handle to the control lane.
+    pub control: ControlSender<C>,
+    /// Sole authority over user-message admission on both user lanes.
+    pub owner: MailboxOwner<U>,
+    /// Address bound to [`UserPriority::Normal`]; derive the high-lane address
+    /// with [`MailboxRef::high`].
+    pub actor_ref: MailboxRef<U>,
+    /// The single consumer of every lane.
+    pub consumer: Consumer<C, U>,
 }
 
 /// The control lane closed because the [`Consumer`] was dropped.
@@ -258,7 +398,7 @@ pub enum RetainedSend {
     Empty,
 }
 
-/// Point-in-time occupancy snapshot of a bounded user lane.
+/// Point-in-time occupancy snapshot of one bounded user lane.
 ///
 /// Sampled directly from the ring's existing ticket counters without adding
 /// extra atomics or locking producers against the consumer. Under concurrent
@@ -292,6 +432,17 @@ impl UserOccupancy {
     pub const fn dequeued(&self) -> u64 {
         self.dequeued
     }
+}
+
+/// Point-in-time occupancy of every lane, from the consumer side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneOccupancy {
+    /// The [`UserPriority::Normal`] lane.
+    pub normal: UserOccupancy,
+    /// The [`UserPriority::High`] lane, or `None` when unprovisioned.
+    pub high: Option<UserOccupancy>,
+    /// Published-or-reserved control items not yet dequeued.
+    pub control_depth: u64,
 }
 
 /// Top bit of a lane's 64-bit `tail` ticket counter, set atomically at consumer
@@ -375,16 +526,16 @@ mod test_hooks {
     }
 }
 
-/// State shared by both lanes and the consumer: the single wakeup point,
+/// State shared by every lane and the consumer: the single wakeup point,
 /// the consumer-liveness flag, and the cold teardown-cut gate.
 struct Core {
     /// Consumer wakeup. Single waiter (the consumer), `notify_one` suffices.
     notify: Notify,
-    /// Published (`Release`) only AFTER both lanes' ticket counters are sealed
-    /// and every reserved slot in both lanes is finalized to published or
+    /// Published (`Release`) only AFTER every lane's ticket counter is sealed
+    /// and every reserved slot in every lane is finalized to published or
     /// cancelled, establishing one shared teardown linearization point.
     consumer_gone: AtomicBool,
-    /// Leaf gate held ONLY by consumer teardown while sealing both lanes and
+    /// Leaf gate held ONLY by consumer teardown while sealing every lane and
     /// cancelling unpublished slots, and acquired ONLY on cold `Closed` return
     /// paths that observed a sealed tail or cancelled slot before
     /// `consumer_gone` became visible. Steady-state sends and receives never
@@ -400,7 +551,7 @@ impl Core {
     }
 
     /// Cold-path barrier ensuring no operation returns `Closed` from consumer
-    /// teardown until both lanes' slot cuts have completed and `consumer_gone`
+    /// teardown until every lane's slot cuts have completed and `consumer_gone`
     /// is published.
     #[cold]
     fn wait_teardown_cut(&self) {
@@ -411,7 +562,7 @@ impl Core {
     }
 }
 
-/// One slot of the user ring. `seq` is the Vyukov ticket, stored as `u32`
+/// One slot of a user ring. `seq` is the Vyukov ticket, stored as `u32`
 /// (all ticket arithmetic is mod 2^32; the live-ticket window is bounded by
 /// `ring.len() < 2^31`, so truncation is sound): it equals the slot's
 /// position when free, `position + 1` once published, and `position - 1`
@@ -422,16 +573,28 @@ struct Slot<U> {
     val: std::cell::UnsafeCell<MaybeUninit<U>>,
 }
 
-impl<U> fmt::Debug for Slot<U> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Slot").finish_non_exhaustive()
-    }
+/// Largest ring length. Live tickets must stay within half the `u32` ticket
+/// space (see [`Slot`]), so the ring length must be below `2^31`.
+const MAX_RING_LEN: usize = 1 << 30;
+
+/// Effective ring length for a requested minimum capacity.
+///
+/// A capacity-0 (rendezvous) config is served by buffer slots: the FIFO and
+/// no-loss semantics are identical, and the send side still paces on the
+/// consumer taking items. The floor is 2 because the Vyukov ticket for "free
+/// next cycle" (`pos + ring_len`) must be distinct from "published"
+/// (`pos + 1`), which collapses at length 1.
+fn ring_len(requested: usize) -> usize {
+    assert!(
+        requested <= MAX_RING_LEN,
+        "user lane capacity {requested} exceeds the u32 ticket window"
+    );
+    requested.max(2).next_power_of_two()
 }
 
-/// The bounded user lane: a Vyukov MPSC ring with in-ring backpressure.
-struct UserLane<U> {
-    /// Ring slots, `ring.len()` is the capacity (min 1) rounded up to a
-    /// power of two.
+/// One bounded user lane: a Vyukov MPSC ring with in-ring backpressure.
+struct Ring<U> {
+    /// Ring slots; the length comes from [`ring_len`].
     ring: Box<[Slot<U>]>,
     /// Next claim ticket for producers (multi-producer CAS), with [`TAIL_CLOSED`]
     /// OR'd in at consumer teardown to establish the linearizable cut.
@@ -440,9 +603,40 @@ struct UserLane<U> {
     head: AtomicU64,
     /// Producer wakeup; each release wakes a registration or stores a permit.
     send_notify: Notify,
+    /// Sends holding a `send_notify` registration (see [`ParkedSender`]).
+    parked_senders: AtomicUsize,
     /// Broadcast capacity observations independently of parked senders.
     capacity_notify: Notify,
-    /// Live [`UserSender`] handles; lane is closed when this reaches 0.
+}
+
+/// Counts one send in `parked_senders` until dropped, so completion,
+/// cancellation and unwinding all uncount it.
+///
+/// Create it after enabling the `Notified` registration and before rechecking
+/// the ring. A pop that reads the count then finds the registration in place.
+/// Dropping a registration that was notified but never polled needs no help
+/// here: tokio passes that `notify_one` on to the next waiter.
+struct ParkedSender<'a>(&'a AtomicUsize);
+
+impl<'a> ParkedSender<'a> {
+    fn register(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for ParkedSender<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Both user lanes under one liveness count.
+struct UserLanes<U> {
+    normal: Ring<U>,
+    high: Option<Ring<U>>,
+    /// Live [`UserSender`] handles across both rings; the lanes close together
+    /// when this reaches 0.
     senders: AtomicUsize,
     core: Arc<Core>,
 }
@@ -451,16 +645,85 @@ struct UserLane<U> {
 // a slot's value is written before its `seq` is published (AcqRel) and read by
 // the consumer only after observing the published `seq` (Acquire); if consumer
 // teardown cancels an unpublished slot (`pos -> pos - 1`), neither the consumer
-// nor `UserLane::drop` ever touches `slot.val`, leaving exclusive access with
+// nor `Ring::drop` ever touches `slot.val`, leaving exclusive access with
 // the claiming producer to recover its value. `U` crosses threads only through
 // that protocol, so `U: Send` suffices.
-unsafe impl<U: Send> Send for UserLane<U> {}
-unsafe impl<U: Send> Sync for UserLane<U> {}
+unsafe impl<U: Send> Send for Ring<U> {}
+unsafe impl<U: Send> Sync for Ring<U> {}
 
-impl<U> UserLane<U> {
+impl<U> UserLanes<U> {
+    /// The ring a handle bound to `priority` sends on.
+    #[inline]
+    fn ring(&self, priority: UserPriority) -> &Ring<U> {
+        match priority {
+            UserPriority::Normal => &self.normal,
+            UserPriority::High => self
+                .high
+                .as_ref()
+                .expect("a high-bound handle is derived only from a provisioned high ring"),
+        }
+    }
+
+    /// Every provisioned ring.
+    fn rings(&self) -> impl Iterator<Item = &Ring<U>> {
+        once(&self.normal).chain(self.high.as_ref())
+    }
+
+    /// True once every [`UserSender`] is gone.
+    #[inline]
+    fn closed(&self) -> bool {
+        self.senders.load(Ordering::Acquire) == 0
+    }
+}
+
+impl<U> Ring<U> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "ring_len bounds the length below the u32 ticket window"
+    )]
+    fn new(requested: usize) -> Self {
+        let ring = (0..ring_len(requested))
+            .map(|i| Slot {
+                seq: AtomicU32::new(i as u32),
+                val: std::cell::UnsafeCell::new(MaybeUninit::uninit()),
+            })
+            .collect();
+        Self {
+            ring,
+            tail: AtomicU64::new(0),
+            head: AtomicU64::new(0),
+            send_notify: Notify::new(),
+            parked_senders: AtomicUsize::new(0),
+            capacity_notify: Notify::new(),
+        }
+    }
+
     #[inline]
     fn mask(&self) -> usize {
         self.ring.len() - 1
+    }
+
+    /// The slot serving ticket `pos`.
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the mask keeps only low bits, which truncation preserves"
+    )]
+    fn slot(&self, pos: u64) -> &Slot<U> {
+        // SAFETY: `ring_len` makes the length a nonzero power of two, so
+        // masking with `len - 1` is always in bounds.
+        unsafe { self.ring.get_unchecked((pos as usize) & self.mask()) }
+    }
+
+    /// True once ticket `pos` is published and not yet consumed. The Acquire
+    /// read orders the producer's write before any later read of the value.
+    #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "ticket arithmetic intentionally operates modulo 2^32; ring_len() bounds the live window"
+    )]
+    fn is_published(&self, pos: u64) -> bool {
+        self.slot(pos).seq.load(Ordering::Acquire) == (pos as u32).wrapping_add(1)
     }
 
     /// Try to publish `*item` into the ring.
@@ -473,9 +736,9 @@ impl<U> UserLane<U> {
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         clippy::comparison_chain,
-        reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
+        reason = "ticket arithmetic intentionally operates modulo 2^32; ring_len() bounds the live window"
     )]
-    fn try_push_option(&self, item: &mut Option<U>) -> PushOutcome {
+    fn try_push_option(&self, core: &Core, item: &mut Option<U>) -> PushOutcome {
         debug_assert!(item.is_some());
         let mask = self.mask();
         let mut pos = self.tail.load(Ordering::Acquire);
@@ -483,7 +746,7 @@ impl<U> UserLane<U> {
         test_hooks::on_user_tail_loaded(pos);
         loop {
             if (pos & TAIL_CLOSED) != 0 {
-                self.core.wait_teardown_cut();
+                core.wait_teardown_cut();
                 return PushOutcome::Closed;
             }
             // SAFETY: `(pos as usize) & mask` is always in bounds.
@@ -507,10 +770,10 @@ impl<U> UserLane<U> {
                         // SAFETY: we exclusively claimed cycle `pos` of this slot;
                         // the free `seq` ticket proves any previous occupant was
                         // consumed. The consumer reads `slot.val` ONLY after
-                        // observing `seq == pos32 + 1` (Acquire), and `UserLane::drop`
+                        // observing `seq == pos32 + 1` (Acquire), and `Ring::drop`
                         // drops `slot.val` ONLY when `seq == pos32 + 1`. If consumer
                         // teardown cancels this slot (`pos32 -> pos32 - 1`), neither
-                        // the consumer nor `UserLane::drop` ever touches `slot.val`,
+                        // the consumer nor `Ring::drop` ever touches `slot.val`,
                         // so this producer retains exclusive access to recover `v`.
                         unsafe { slot.val.get().write(MaybeUninit::new(v)) };
                         match slot.seq.compare_exchange(
@@ -524,7 +787,7 @@ impl<U> UserLane<U> {
                                 debug_assert_eq!(actual, pos32.wrapping_sub(1));
                                 let recovered = unsafe { slot.val.get().read().assume_init() };
                                 *item = Some(recovered);
-                                self.core.wait_teardown_cut();
+                                core.wait_teardown_cut();
                                 return PushOutcome::Closed;
                             }
                         }
@@ -532,12 +795,12 @@ impl<U> UserLane<U> {
                     Err(actual) => pos = actual,
                 }
             } else if diff < 0 {
-                if self.core.consumer_gone.load(Ordering::Acquire) {
+                if core.consumer_gone.load(Ordering::Acquire) {
                     return PushOutcome::Closed;
                 }
                 let current_tail = self.tail.load(Ordering::Acquire);
                 if (current_tail & TAIL_CLOSED) != 0 {
-                    self.core.wait_teardown_cut();
+                    core.wait_teardown_cut();
                     return PushOutcome::Closed;
                 }
                 if current_tail != pos {
@@ -552,53 +815,50 @@ impl<U> UserLane<U> {
     }
 
     /// Dequeue the head item, if one is published. Consumer-only.
+    ///
+    /// The item stays in `retained`, this ring's own slot, until every wake
+    /// call returns. If a waker panics, the next pop of this ring reads no slot
+    /// and hands the retained item back after repeating its wakes.
     #[inline]
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
+        reason = "ticket arithmetic intentionally operates modulo 2^32; ring_len() bounds the live window"
     )]
-    fn pop(&self, retained_user: &mut Option<U>) -> Option<U> {
-        let head = self.head.load(Ordering::Relaxed);
-        let head = if retained_user.is_some() {
-            head.wrapping_sub(1)
-        } else {
-            // SAFETY: `(head as usize) & mask` is always in bounds.
-            let slot = unsafe { self.ring.get_unchecked((head as usize) & self.mask()) };
-            let head32 = head as u32;
-            if slot.seq.load(Ordering::Acquire) != head32.wrapping_add(1) {
+    fn pop(&self, retained: &mut Option<U>) -> Option<U> {
+        if retained.is_none() {
+            let head = self.head.load(Ordering::Relaxed);
+            if !self.is_published(head) {
                 return None;
             }
+            let slot = self.slot(head);
+            let head32 = head as u32;
             // SAFETY: the published `seq` (Acquire) orders the producer's write
             // before this read; only the consumer pops, and the slot is not
             // reused until re-ticketed below.
-            *retained_user = Some(unsafe { slot.val.get().read().assume_init() });
+            *retained = Some(unsafe { slot.val.get().read().assume_init() });
             slot.seq.store(
                 head32.wrapping_add(self.ring.len() as u32),
                 Ordering::Release,
             );
             self.head.store(head.wrapping_add(1), Ordering::Relaxed);
-            head
-        };
-        // Wake one producer every eighth pop;
-        // a parked producer is also released by the consumer's pre-park
-        // check, so it can never sleep past an empty ring.
-        if head.is_multiple_of(8) {
+        }
+        // The count is read with a read-modify-write, not a load: a `SeqCst`
+        // load may still be reordered before the `Release` store that freed the
+        // slot. Read-modify-writes of one atomic are totally ordered, so either
+        // this one sees a parking sender's increment and wakes a producer, or
+        // that increment synchronizes with this one and the sender's recheck
+        // finds the slot free.
+        if self.parked_senders.fetch_add(0, Ordering::SeqCst) > 0 {
             self.release_one_waiter();
         }
         self.capacity_notify.notify_waiters();
-        retained_user.take()
+        retained.take()
     }
 
     /// Wake one registered producer or leave a permit for its next wait.
     #[inline]
     fn release_one_waiter(&self) {
         self.send_notify.notify_one();
-    }
-
-    /// True once every [`UserSender`] is gone.
-    #[inline]
-    fn closed(&self) -> bool {
-        self.senders.load(Ordering::Acquire) == 0
     }
 
     /// Sample point-in-time ring occupancy from the existing ticket counters.
@@ -626,28 +886,95 @@ impl<U> UserLane<U> {
             dequeued: head,
         }
     }
-}
 
-impl<U> Drop for UserLane<U> {
+    /// Seal ticket allocation and return the cut: the tickets claimed so far.
+    fn seal(&self) -> u64 {
+        self.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED
+    }
+
+    /// Finalize every reserved, unread slot below `cut_tail` to published or
+    /// cancelled. Consumer-only, after [`Self::seal`].
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
+        reason = "ticket arithmetic intentionally operates modulo 2^32; ring_len() bounds the live window"
     )]
+    fn cut_in_place(&self, cut_tail: u64) {
+        let head = self.head.load(Ordering::Relaxed);
+        let mask = self.mask();
+        for pos in head..cut_tail {
+            // SAFETY: `(pos as usize) & mask` is always in bounds.
+            let slot = unsafe { self.ring.get_unchecked((pos as usize) & mask) };
+            let pos32 = pos as u32;
+            if let Err(actual) = slot.seq.compare_exchange(
+                pos32,
+                pos32.wrapping_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                debug_assert_eq!(actual, pos32.wrapping_add(1));
+            }
+        }
+    }
+
+    /// Move out this ring's retained item, then every published item below
+    /// `cut_tail`, in FIFO order. Consumer-only, after [`Self::cut_in_place`].
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "ticket arithmetic intentionally operates modulo 2^32; ring_len() bounds the live window"
+    )]
+    fn collect_cut(&self, cut_tail: u64, retained: &mut Option<U>) -> Vec<U> {
+        let mut items = Vec::from_iter(retained.take());
+        let head = self.head.load(Ordering::Relaxed);
+        let mask = self.mask();
+        for pos in head..cut_tail {
+            // SAFETY: `(pos as usize) & mask` is always in bounds.
+            let slot = unsafe { self.ring.get_unchecked((pos as usize) & mask) };
+            let pos32 = pos as u32;
+            if slot.seq.load(Ordering::Acquire) == pos32.wrapping_add(1) {
+                // SAFETY: `pos32 + 1` (Acquire) orders the producer's write
+                // before this read; exclusive consumer after cut.
+                let v = unsafe { slot.val.get().read().assume_init() };
+                slot.seq.store(pos32.wrapping_sub(1), Ordering::Release);
+                items.push(v);
+            }
+        }
+        self.head.store(cut_tail, Ordering::Relaxed);
+        items
+    }
+}
+
+/// Drop every item `items` yields. If one destructor unwinds, the guard drops
+/// the rest while that panic propagates; a second panic then aborts, as it
+/// does for `Vec`. `items` must advance past an item before yielding it.
+fn drop_all<T>(items: impl Iterator<Item = T>) {
+    struct Remaining<I: Iterator>(I);
+
+    impl<I: Iterator> Drop for Remaining<I> {
+        fn drop(&mut self) {
+            self.0.by_ref().for_each(drop);
+        }
+    }
+
+    let mut remaining = Remaining(items);
+    remaining.0.by_ref().for_each(drop);
+}
+
+impl<U> Drop for Ring<U> {
     fn drop(&mut self) {
         // Quiescent: all senders and the consumer are gone, so `head..tail`
         // contains at most the published-but-unconsumed items.
         let head = self.head.load(Ordering::Relaxed); // quiescent: &mut self
         let tail = self.tail.load(Ordering::Relaxed) & !TAIL_CLOSED; // quiescent: &mut self
-        for pos in head..tail {
-            let slot = &self.ring[(pos as usize) & self.mask()];
-            if slot.seq.load(Ordering::Relaxed) == (pos as u32).wrapping_add(1) {
-                // SAFETY: published and never consumed; exclusive `&mut self`.
-                // `assume_init_drop` drops the CONTENTS — a plain
-                // `drop_in_place` on the `MaybeUninit` drops only the
-                // wrapper, which has no drop glue (payload leak).
-                unsafe { (*slot.val.get()).assume_init_drop() };
-            }
-        }
+        let ring = &*self;
+        drop_all(
+            (head..tail)
+                .filter(|&pos| ring.is_published(pos))
+                .map(|pos| {
+                    // SAFETY: published and never consumed, with exclusive `&mut self`;
+                    // the range yields each ticket once, so each value moves out once.
+                    unsafe { ring.slot(pos).val.get().read().assume_init() }
+                }),
+        );
     }
 }
 
@@ -696,7 +1023,7 @@ impl<C> CBlock<C> {
 /// The unbounded control sideband: a lock-free MPSC chain of single-use
 /// blocks. Producers claim a global ticket with one `fetch_add` and publish
 /// into their slot; the single consumer pops in ticket order lock-free.
-/// Control never shares the user ring, so a full ring can never delay it.
+/// Control never shares a user ring, so a full ring can never delay it.
 struct ControlLane<C> {
     /// Next claim ticket (multi-producer `fetch_add`; unbounded), with [`TAIL_CLOSED`]
     /// OR'd in at consumer teardown to establish the linearizable cut.
@@ -739,34 +1066,26 @@ struct ControlLane<C> {
 unsafe impl<C: Send> Send for ControlLane<C> {}
 unsafe impl<C: Send> Sync for ControlLane<C> {}
 
+/// Registers one push against [`ControlLane::reclaim`]. Absent under loom,
+/// where `reclaim` never frees a block.
+#[cfg(not(loom))]
 struct InFlightGuard<'a, C> {
-    #[cfg(not(loom))]
     lane: &'a ControlLane<C>,
-    #[cfg(loom)]
-    _lane: std::marker::PhantomData<&'a ControlLane<C>>,
 }
 
+#[cfg(not(loom))]
 impl<'a, C> InFlightGuard<'a, C> {
     #[inline]
     fn enter(lane: &'a ControlLane<C>) -> Self {
-        #[cfg(not(loom))]
-        {
-            lane.in_flight.fetch_add(1, Ordering::SeqCst);
-            Self { lane }
-        }
-        #[cfg(loom)]
-        {
-            Self {
-                _lane: std::marker::PhantomData,
-            }
-        }
+        lane.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self { lane }
     }
 }
 
+#[cfg(not(loom))]
 impl<C> Drop for InFlightGuard<'_, C> {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(not(loom))]
         self.lane.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -826,6 +1145,7 @@ impl<C> ControlLane<C> {
         // Register `in_flight` BEFORE loading or dereferencing any block pointer
         // so `reclaim` (Dekker over `SeqCst`) cannot free `tail_block` or
         // `first_block` while this push inspects, walks, or commits into the chain.
+        #[cfg(not(loom))]
         let in_flight = InFlightGuard::enter(self);
         let want = pos / CBLOCK_U64;
         let mut b = self.tail_block.load(Ordering::SeqCst);
@@ -878,6 +1198,7 @@ impl<C> ControlLane<C> {
         // under `in_flight` and `Arc<ControlLane>`.
         let slot = unsafe { &(*b).slots[(pos % CBLOCK_U64) as usize] };
         let result = Self::commit_slot(slot, item);
+        #[cfg(not(loom))]
         drop(in_flight);
         if result.is_err() {
             self.core.wait_teardown_cut();
@@ -918,10 +1239,10 @@ impl<C> ControlLane<C> {
         if cfg!(loom) {
             return;
         }
-        // Amortize: reclaim every 4th block crossing — the retired prefix
+        // Amortize: reclaim on every 8th block crossing — the retired prefix
         // stays bounded by a few blocks (and is reclaimed wholesale at lane
-        // drop), while the drain hot path pays the check once per 4
-        // crossings instead of every crossing.
+        // drop), while the drain hot path pays the check, and the dealloc
+        // churn, once per 8 crossings.
         if unsafe { &*cursor }.idx % 8 != 0 {
             return;
         }
@@ -929,23 +1250,20 @@ impl<C> ControlLane<C> {
         // SAFETY: `tb` and `cursor` are live blocks (reclamation only ever
         // frees strictly behind both).
         let bound = unsafe { &*tb }.idx.min(unsafe { &*cursor }.idx);
-        // Advance the frontier to the first block at or after `bound`.
+        // Advance the frontier to the first block at or after `bound`. The
+        // walk cannot run off the chain: `bound` is the index of a linked
+        // block at or after `first_block`.
         let mut stop = self.first_block.load(Ordering::Relaxed);
-        while !stop.is_null() && unsafe { &*stop }.idx < bound {
+        while unsafe { &*stop }.idx < bound {
             stop = unsafe { &*stop }.next.load(Ordering::Acquire);
         }
         self.first_block.store(stop, Ordering::SeqCst);
         if self.in_flight.load(Ordering::SeqCst) != 0 {
             return;
         }
+        // `free_anchor` never passes `first_block`, so this walk reaches `stop`.
         let mut b = self.free_anchor.load(Ordering::Relaxed);
-        // Amortize: free in batches — the retired prefix keeps the leak
-        // bounded by a few blocks, and bulk-freeing avoids per-crossing
-        // dealloc churn in the drain hot path.
-        if unsafe { &*stop }.idx - unsafe { &*b }.idx < 4 {
-            return;
-        }
-        while !b.is_null() && b != stop {
+        while b != stop {
             let next = unsafe { &*b }.next.load(Ordering::Acquire);
             // SAFETY: the consumer crossed every block below `stop`, so
             // all their slots were consumed (values moved out, nothing to
@@ -957,6 +1275,17 @@ impl<C> ControlLane<C> {
         self.free_anchor.store(b, Ordering::Relaxed);
     }
 
+    /// Published-or-reserved tickets at or after the consumer's pop ticket.
+    #[inline]
+    fn depth_from(&self, popped: u64) -> u64 {
+        let claimed = self.tail.load(Ordering::Acquire) & !TAIL_CLOSED;
+        // The consumer pops a ticket only after observing its publication
+        // (Acquire), which orders the claim before this load.
+        claimed
+            .checked_sub(popped)
+            .expect("the consumer pops only claimed control tickets")
+    }
+
     /// True once every [`ControlSender`] is gone.
     #[inline]
     fn closed(&self) -> bool {
@@ -965,31 +1294,54 @@ impl<C> ControlLane<C> {
 }
 
 impl<C> Drop for ControlLane<C> {
+    fn drop(&mut self) {
+        // Quiescent: all senders and the consumer are gone, so the cursor owns
+        // every block the consumer has not freed (those are behind `free_anchor`).
+        drop_all(UnreadControl {
+            block: self.free_anchor.load(Ordering::Relaxed), // quiescent: &mut self
+            pos: self.consumed.load(Ordering::Relaxed),      // quiescent: &mut self
+        });
+    }
+}
+
+/// Owning cursor over a quiescent control lane. Yields every published, unread
+/// item and frees each block once it has moved past it, so running it to the
+/// end also frees the whole chain.
+struct UnreadControl<C> {
+    block: *mut CBlock<C>,
+    /// Next ticket to visit. Slots below it were consumed; slots past the last
+    /// claimed ticket are still `CSLOT_EMPTY`, so no upper bound is needed.
+    pos: u64,
+}
+
+impl<C> Iterator for UnreadControl<C> {
+    type Item = C;
+
     #[allow(
         clippy::cast_possible_truncation,
         reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
     )]
-    fn drop(&mut self) {
-        // Quiescent: all senders and the consumer are gone. Reclaim every
-        // published-but-unconsumed slot, then free the remaining chain
-        // (blocks the consumer already freed are behind `free_anchor`).
-        let consumed = self.consumed.load(Ordering::Relaxed); // quiescent: &mut self
-        let tail = self.tail.load(Ordering::Relaxed) & !TAIL_CLOSED; // quiescent: &mut self
-        let mut b = self.free_anchor.load(Ordering::Relaxed); // quiescent: &mut self
-        while !b.is_null() {
-            let block = unsafe { Box::from_raw(b) };
-            let base = block.idx * CBLOCK_U64;
-            for pos in base.max(consumed)..(base + CBLOCK_U64).min(tail) {
-                let slot = &block.slots[(pos % CBLOCK_U64) as usize];
+    fn next(&mut self) -> Option<C> {
+        while !self.block.is_null() {
+            // SAFETY: the cursor exclusively owns every block from `block` on.
+            let block = unsafe { &*self.block };
+            let end = (block.idx + 1) * CBLOCK_U64;
+            while self.pos < end {
+                let slot = &block.slots[(self.pos % CBLOCK_U64) as usize];
+                self.pos += 1;
                 if slot.state.load(Ordering::Relaxed) == CSLOT_PUBLISHED {
-                    // SAFETY: published and never consumed; exclusive ownership.
-                    // `assume_init_drop` drops the CONTENTS — see
-                    // `UserLane::drop`.
-                    unsafe { (*slot.val.get()).assume_init_drop() };
+                    // SAFETY: published and never consumed; `pos` is already
+                    // past this slot, so the value moves out exactly once.
+                    return Some(unsafe { slot.val.get().read().assume_init() });
                 }
             }
-            b = block.next.load(Ordering::Relaxed); // quiescent: &mut self
+            let next = block.next.load(Ordering::Relaxed);
+            // SAFETY: every slot of this block is consumed, moved out or never
+            // published, and the chain links each block exactly once.
+            drop(unsafe { Box::from_raw(self.block) });
+            self.block = next;
         }
+        None
     }
 }
 
@@ -1017,7 +1369,7 @@ impl<C> Drop for ControlSender<C> {
         self.lane.core.notify.sync_point();
         if self.lane.senders.fetch_sub(1, Ordering::Release) == 1 {
             // Last sender: wake a parked consumer so `recv` can observe the
-            // closure and return `None` once both lanes are drained.
+            // closure and return `None` once every lane is drained.
             self.lane.core.wake_consumer();
         }
     }
@@ -1089,17 +1441,19 @@ impl<C> ControlSender<C> {
     }
 }
 
-/// Cloneable handle to the bounded user lane.
+/// Cloneable handle to one bounded user lane.
+///
+/// Every method acts on the lane the handle is bound to. Handles of both lanes
+/// share one liveness count: [`Received::UserLaneClosed`] waits for all of them.
 pub struct UserSender<U> {
-    lane: Arc<UserLane<U>>,
+    lanes: Arc<UserLanes<U>>,
+    /// `High` only when `lanes.high` is provisioned.
+    priority: UserPriority,
 }
 
 impl<U> Clone for UserSender<U> {
     fn clone(&self) -> Self {
-        self.lane.senders.fetch_add(1, Ordering::Relaxed);
-        Self {
-            lane: self.lane.clone(),
-        }
+        self.bound_to(self.priority)
     }
 }
 
@@ -1108,24 +1462,50 @@ impl<U> Drop for UserSender<U> {
         // Retire the sender permit BEFORE invoking any consumer waker so a
         // panicking waker cannot strand the count nonzero — see `ControlSender::drop`.
         #[cfg(loom)]
-        self.lane.core.notify.sync_point();
-        if self.lane.senders.fetch_sub(1, Ordering::Release) == 1 {
-            self.lane.core.wake_consumer();
+        self.lanes.core.notify.sync_point();
+        if self.lanes.senders.fetch_sub(1, Ordering::Release) == 1 {
+            self.lanes.core.wake_consumer();
         }
     }
 }
 
 impl<U> UserSender<U> {
+    /// Another counting sender on the lane `priority`, which must be provisioned.
+    fn bound_to(&self, priority: UserPriority) -> Self {
+        self.lanes.senders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            lanes: self.lanes.clone(),
+            priority,
+        }
+    }
+
+    /// A sender bound to the high lane, or `None` when the channel was built
+    /// without one. Counts as a sender exactly like `Clone`.
+    #[must_use]
+    pub fn high(&self) -> Option<Self> {
+        self.lanes
+            .high
+            .is_some()
+            .then(|| self.bound_to(UserPriority::High))
+    }
+
+    /// The lane this sender is bound to.
+    #[must_use]
+    pub const fn priority(&self) -> UserPriority {
+        self.priority
+    }
+
     #[cfg(not(loom))]
     async fn send_option(&self, item: &mut Option<U>) -> RetainedSend {
-        let lane = &self.lane;
+        let core = &self.lanes.core;
+        let ring = self.lanes.ring(self.priority);
         loop {
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
+            if core.consumer_gone.load(Ordering::Acquire) {
                 return RetainedSend::Closed;
             }
-            match lane.try_push_option(item) {
+            match ring.try_push_option(core, item) {
                 PushOutcome::Published => {
-                    lane.core.wake_consumer();
+                    core.wake_consumer();
                     return RetainedSend::Admitted;
                 }
                 PushOutcome::Closed => return RetainedSend::Closed,
@@ -1133,22 +1513,23 @@ impl<U> UserSender<U> {
             }
             // Ring full: register before rechecking. A concurrent capacity
             // release or consumer teardown wakes this registration or leaves a permit.
-            let notified = lane.send_notify.notified();
+            let notified = ring.send_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match lane.try_push_option(item) {
+            let _parked = ParkedSender::register(&ring.parked_senders);
+            match ring.try_push_option(core, item) {
                 PushOutcome::Published => {
-                    lane.core.wake_consumer();
+                    core.wake_consumer();
                     return RetainedSend::Admitted;
                 }
                 PushOutcome::Closed => return RetainedSend::Closed,
                 PushOutcome::Full => {}
             }
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
+            if core.consumer_gone.load(Ordering::Acquire) {
                 return RetainedSend::Closed;
             }
             notified.await;
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
+            if core.consumer_gone.load(Ordering::Acquire) {
                 return RetainedSend::Closed;
             }
         }
@@ -1156,34 +1537,36 @@ impl<U> UserSender<U> {
 
     #[cfg(loom)]
     fn send_option_blocking(&self, item: &mut Option<U>) -> RetainedSend {
-        let lane = &self.lane;
+        let core = &self.lanes.core;
+        let ring = self.lanes.ring(self.priority);
         loop {
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
+            if core.consumer_gone.load(Ordering::Acquire) {
                 return RetainedSend::Closed;
             }
-            match lane.try_push_option(item) {
+            match ring.try_push_option(core, item) {
                 PushOutcome::Published => {
-                    lane.core.wake_consumer();
+                    core.wake_consumer();
                     return RetainedSend::Admitted;
                 }
                 PushOutcome::Closed => return RetainedSend::Closed,
                 PushOutcome::Full => {}
             }
             // Register before rechecking, matching the async producer.
-            lane.send_notify.enable();
-            match lane.try_push_option(item) {
+            ring.send_notify.enable();
+            let _parked = ParkedSender::register(&ring.parked_senders);
+            match ring.try_push_option(core, item) {
                 PushOutcome::Published => {
-                    lane.core.wake_consumer();
+                    core.wake_consumer();
                     return RetainedSend::Admitted;
                 }
                 PushOutcome::Closed => return RetainedSend::Closed,
                 PushOutcome::Full => {}
             }
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
+            if core.consumer_gone.load(Ordering::Acquire) {
                 return RetainedSend::Closed;
             }
-            lane.send_notify.wait();
-            if lane.core.consumer_gone.load(Ordering::Acquire) {
+            ring.send_notify.wait();
+            if core.consumer_gone.load(Ordering::Acquire) {
                 return RetainedSend::Closed;
             }
         }
@@ -1235,13 +1618,18 @@ impl<U> UserSender<U> {
     /// if the consumer is gone — each carrying `item` back.
     #[inline]
     pub fn try_send(&self, item: U) -> Result<(), TrySendError<U>> {
-        if self.lane.core.consumer_gone.load(Ordering::Acquire) {
+        let core = &self.lanes.core;
+        if core.consumer_gone.load(Ordering::Acquire) {
             return Err(TrySendError::Closed(item));
         }
         let mut slot = Some(item);
-        match self.lane.try_push_option(&mut slot) {
+        match self
+            .lanes
+            .ring(self.priority)
+            .try_push_option(core, &mut slot)
+        {
             PushOutcome::Published => {
-                self.lane.core.wake_consumer();
+                core.wake_consumer();
                 Ok(())
             }
             PushOutcome::Full => Err(TrySendError::Full(
@@ -1256,27 +1644,32 @@ impl<U> UserSender<U> {
     }
 
     /// Derive a non-owning anchor from this sender (address-table
-    /// endpoint). The anchor holds no liveness: the lane closes when the
-    /// last counting `UserSender` drops even while anchors are held.
+    /// endpoint), bound to the same lane. The anchor holds no liveness: the
+    /// user lanes close when the last counting `UserSender` drops even while
+    /// anchors are held.
     #[must_use]
     pub fn anchor(&self) -> UserAnchor<U> {
         #[cfg(not(loom))]
-        let lane = Arc::downgrade(&self.lane);
+        let lanes = Arc::downgrade(&self.lanes);
         #[cfg(loom)]
-        let lane = self.lane.clone();
-        UserAnchor { lane }
+        let lanes = self.lanes.clone();
+        UserAnchor {
+            lanes,
+            priority: self.priority,
+            has_high_lane: self.lanes.high.is_some(),
+        }
     }
 
-    /// Observe point-in-time user-lane occupancy without blocking or modifying
-    /// admission state.
+    /// Observe point-in-time occupancy of this sender's lane without blocking
+    /// or modifying admission state.
     #[must_use]
     pub fn occupancy(&self) -> UserOccupancy {
-        self.lane.occupancy()
+        self.lanes.ring(self.priority).occupancy()
     }
 }
 
-/// Non-owning weak capability to the user lane (address-table
-/// endpoint). Holds no liveness: the lane closes when the last counting
+/// Non-owning weak capability to one user lane (address-table
+/// endpoint). Holds no liveness: the lanes close when the last counting
 /// [`UserSender`] drops even while anchors are held. Every delivery first
 /// atomically acquires a temporary live [`UserSender`], so a delivery racing
 /// the last sender drop either linearizes entirely before `UserLaneClosed`
@@ -1289,12 +1682,17 @@ impl<U> UserSender<U> {
 /// hardware by `tests/leak.rs`.
 pub struct UserAnchor<U> {
     #[cfg(not(loom))]
-    lane: Weak<UserLane<U>>,
+    lanes: Weak<UserLanes<U>>,
     #[cfg(loom)]
-    lane: Arc<UserLane<U>>,
+    lanes: Arc<UserLanes<U>>,
+    priority: UserPriority,
+    /// Copied from the fixed lane layout, so [`Self::high`] needs no upgrade.
+    has_high_lane: bool,
 }
 
 /// Affine authority over user-message admission for an actor mailbox.
+///
+/// One owner admits to both user lanes: closing it closes both together.
 ///
 /// Unlike [`UserSender`], this capability is deliberately not cloneable and
 /// does not expose a counting sender. Cloneable addresses are obtained as
@@ -1310,6 +1708,7 @@ pub struct UserAnchor<U> {
 #[must_use = "dropping the mailbox owner closes user-message admission"]
 pub struct MailboxOwner<U> {
     admission: Arc<Mutex<MailboxAdmission<U>>>,
+    has_high_lane: bool,
 }
 
 /// Admission is independent of the sender count: already acquired permits
@@ -1323,30 +1722,36 @@ enum MailboxAdmission<U> {
 }
 
 impl<U> MailboxOwner<U> {
-    /// Create another non-owning, cloneable address for this mailbox.
+    /// Create another non-owning, cloneable address for this mailbox, bound to
+    /// [`UserPriority::Normal`].
     #[must_use]
     pub fn actor_ref(&self) -> MailboxRef<U> {
         #[cfg(not(loom))]
         let admission = Arc::downgrade(&self.admission);
         #[cfg(loom)]
         let admission = self.admission.clone();
-        MailboxRef { admission }
+        MailboxRef {
+            admission,
+            priority: UserPriority::Normal,
+            has_high_lane: self.has_high_lane,
+        }
     }
 
-    /// Observe point-in-time user-lane occupancy without modifying admission state.
+    /// Observe point-in-time occupancy of the [`UserPriority::Normal`] lane
+    /// without modifying admission state.
     #[must_use]
     pub fn occupancy(&self) -> UserOccupancy {
         let admission = self.admission.lock().expect("mailbox admission poisoned");
         match &*admission {
-            MailboxAdmission::Open(sender) => sender.lane.occupancy(),
+            MailboxAdmission::Open(sender) => sender.occupancy(),
             MailboxAdmission::Closed => {
                 unreachable!("live MailboxOwner always holds Open admission")
             }
         }
     }
 
-    /// Atomically close admission with respect to deliveries through every
-    /// [`MailboxRef`], including stale clones.
+    /// Atomically close admission to both user lanes with respect to
+    /// deliveries through every [`MailboxRef`], including stale clones.
     ///
     /// A racing delivery has exactly one of two outcomes: it acquired a
     /// temporary sender before this close and must be received before the
@@ -1364,15 +1769,21 @@ impl<U> Drop for MailboxOwner<U> {
             replace(&mut *admission, MailboxAdmission::Closed)
         };
         // Final lane destruction can drop queued user payloads; release the
-        // admission lock before dropping the durable sender and its lane.
+        // admission lock before dropping the durable sender and its lanes.
         if let MailboxAdmission::Open(sender) = &retired_admission {
-            sender.lane.capacity_notify.notify_waiters();
+            let mut wakes = IsolatedWakes::new();
+            for ring in sender.lanes.rings() {
+                wakes.run(|| ring.capacity_notify.notify_waiters());
+            }
+            wakes.propagate();
         }
         drop(retired_admission);
     }
 }
 
 /// Cloneable, non-owning actor address governed by a [`MailboxOwner`].
+///
+/// Every method acts on the user lane the address is bound to.
 ///
 /// Each send acquires exactly one temporary admission permit. Unlike
 /// [`UserAnchor`], this restricted address deliberately does not expose that
@@ -1383,23 +1794,53 @@ pub struct MailboxRef<U> {
     admission: Weak<Mutex<MailboxAdmission<U>>>,
     #[cfg(loom)]
     admission: Arc<Mutex<MailboxAdmission<U>>>,
+    priority: UserPriority,
+    /// Copied from the fixed lane layout, so [`Self::high`] needs no upgrade.
+    has_high_lane: bool,
 }
 
 impl<U> Clone for MailboxRef<U> {
     fn clone(&self) -> Self {
         Self {
             admission: self.admission.clone(),
+            priority: self.priority,
+            has_high_lane: self.has_high_lane,
         }
     }
 }
 
 impl<U> MailboxRef<U> {
+    /// An address bound to the high lane, or `None` when unprovisioned.
+    ///
+    /// Answerable without upgrading the weak admission handle: the lane layout
+    /// is fixed at [`mailbox_channel`] time and copied into every address, so
+    /// the answer does not change after admission closes.
+    #[must_use]
+    pub fn high(&self) -> Option<Self> {
+        self.has_high_lane.then(|| Self {
+            priority: UserPriority::High,
+            ..self.clone()
+        })
+    }
+
+    /// The lane this address is bound to.
+    #[must_use]
+    pub const fn priority(&self) -> UserPriority {
+        self.priority
+    }
+
+    /// Sample whether the next insertion ticket is free. `Pending` is safe to
+    /// park on when the caller registered with `capacity_notify` first: every
+    /// pop, admission closure and teardown broadcasts after taking effect.
+    #[cfg(any(test, not(loom)))]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,
         reason = "the observed insertion ticket uses the existing bounded u32 ring window"
     )]
-    fn observe_capacity(&self, lane: &UserLane<U>) -> Poll<Capacity> {
+    fn observe_capacity(&self, lanes: &UserLanes<U>) -> Poll<Capacity> {
+        let core = &lanes.core;
+        let ring = lanes.ring(self.priority);
         loop {
             let (position, ticket_difference) = {
                 #[cfg(not(loom))]
@@ -1409,44 +1850,32 @@ impl<U> MailboxRef<U> {
                 #[cfg(loom)]
                 let admission = self.admission.clone();
                 let admission = admission.lock().expect("mailbox admission poisoned");
-                if matches!(&*admission, MailboxAdmission::Closed)
-                    || lane.core.consumer_gone.load(Ordering::Acquire)
-                {
+                if matches!(&*admission, MailboxAdmission::Closed) {
                     return Poll::Ready(Capacity::Closed);
                 }
-                let position = lane.tail.load(Ordering::Acquire);
+                // Teardown seals the tail before it publishes `consumer_gone`,
+                // so the seal alone reports a departed consumer.
+                let position = ring.tail.load(Ordering::Acquire);
                 if (position & TAIL_CLOSED) != 0 {
                     drop(admission);
-                    lane.core.wait_teardown_cut();
+                    core.wait_teardown_cut();
                     return Poll::Ready(Capacity::Closed);
                 }
-                let sequence = lane.ring[(position as usize) & lane.mask()]
-                    .seq
-                    .load(Ordering::Acquire);
+                let sequence = ring.slot(position).seq.load(Ordering::Acquire);
                 (position, sequence.wrapping_sub(position as u32) as i32)
             };
-            match ticket_difference.cmp(&0) {
-                TicketOrder::Equal => return Poll::Ready(Capacity::Available),
-                TicketOrder::Greater => continue,
-                TicketOrder::Less => {
-                    if lane.core.consumer_gone.load(Ordering::Acquire) {
-                        return Poll::Ready(Capacity::Closed);
-                    }
-                    let current_tail = lane.tail.load(Ordering::Acquire);
-                    if (current_tail & TAIL_CLOSED) != 0 {
-                        lane.core.wait_teardown_cut();
-                        return Poll::Ready(Capacity::Closed);
-                    }
-                    if current_tail != position {
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
+            if ticket_difference == 0 {
+                return Poll::Ready(Capacity::Available);
+            }
+            // Any change of `tail`, the seal included, makes the sample stale.
+            if ticket_difference < 0 && ring.tail.load(Ordering::Acquire) == position {
+                return Poll::Pending;
             }
         }
     }
 
-    /// Wait until an insertion ticket is available or this mailbox closes.
+    /// Wait until an insertion ticket is available on this address's lane or
+    /// this mailbox closes.
     ///
     /// This operation takes no message, reserves no slot and holds no sender
     /// permit. Cancelling its future leaves outside originals untouched and
@@ -1460,21 +1889,22 @@ impl<U> MailboxRef<U> {
     /// original queued messages remain recoverable or owned until surrender.
     #[cfg(not(loom))]
     pub async fn wait_for_capacity(&self) -> Capacity {
-        let lane = {
+        let lanes = {
             let Some(admission) = self.admission.upgrade() else {
                 return Capacity::Closed;
             };
             let admission = admission.lock().expect("mailbox admission poisoned");
             match &*admission {
-                MailboxAdmission::Open(sender) => sender.lane.clone(),
+                MailboxAdmission::Open(sender) => sender.lanes.clone(),
                 MailboxAdmission::Closed => return Capacity::Closed,
             }
         };
+        let ring = lanes.ring(self.priority);
         loop {
-            let notified = lane.capacity_notify.notified();
+            let notified = ring.capacity_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.observe_capacity(&lane) {
+            match self.observe_capacity(&lanes) {
                 Poll::Ready(capacity) => return capacity,
                 Poll::Pending => notified.await,
             }
@@ -1487,7 +1917,7 @@ impl<U> MailboxRef<U> {
         #[cfg(loom)]
         let admission = self.admission.clone();
         let sender = match &*admission.lock().expect("mailbox admission poisoned") {
-            MailboxAdmission::Open(sender) => Some(sender.clone()),
+            MailboxAdmission::Open(sender) => Some(sender.bound_to(self.priority)),
             MailboxAdmission::Closed => None,
         };
         // The lock and promoted admission Arc are gone before any delivery
@@ -1553,8 +1983,8 @@ impl<U> MailboxRef<U> {
         sender.try_send(item)
     }
 
-    /// Observe point-in-time user-lane occupancy while mailbox admission is
-    /// still open.
+    /// Observe point-in-time occupancy of this address's lane while mailbox
+    /// admission is still open.
     ///
     /// Returns `None` once the owning [`MailboxOwner`] has closed admission.
     #[must_use]
@@ -1565,7 +1995,7 @@ impl<U> MailboxRef<U> {
         let admission = self.admission.clone();
         let guard = admission.lock().expect("mailbox admission poisoned");
         match &*guard {
-            MailboxAdmission::Open(sender) => Some(sender.lane.occupancy()),
+            MailboxAdmission::Open(sender) => Some(sender.lanes.ring(self.priority).occupancy()),
             MailboxAdmission::Closed => None,
         }
     }
@@ -1574,13 +2004,32 @@ impl<U> MailboxRef<U> {
 impl<U> Clone for UserAnchor<U> {
     fn clone(&self) -> Self {
         Self {
-            lane: self.lane.clone(),
+            lanes: self.lanes.clone(),
+            priority: self.priority,
+            has_high_lane: self.has_high_lane,
         }
     }
 }
 
 impl<U> UserAnchor<U> {
-    /// Acquire a temporary live [`UserSender`] iff the lane is still open.
+    /// An anchor bound to the high lane, or `None` when the channel was built
+    /// without one. Holds no liveness, like the anchor it is derived from.
+    #[must_use]
+    pub fn high(&self) -> Option<Self> {
+        self.has_high_lane.then(|| Self {
+            priority: UserPriority::High,
+            ..self.clone()
+        })
+    }
+
+    /// The lane this anchor is bound to.
+    #[must_use]
+    pub const fn priority(&self) -> UserPriority {
+        self.priority
+    }
+
+    /// Acquire a temporary live [`UserSender`] on this anchor's lane iff the
+    /// user lanes are still open.
     ///
     /// The liveness increment is CONDITIONAL and atomic — one read-modify-
     /// write loop over the live-sender count that succeeds only while the
@@ -1595,26 +2044,26 @@ impl<U> UserAnchor<U> {
         // alive. Then the conditional RMW gates on the live-sender count —
         // the `Weak` step only fails once the lane is fully reclaimed.
         #[cfg(not(loom))]
-        let lane = self.lane.upgrade()?;
+        let lanes = self.lanes.upgrade()?;
         #[cfg(loom)]
-        let lane = self.lane.clone();
+        let lanes = self.lanes.clone();
+        // Conditional: succeed only while the count is nonzero — a zero count
+        // is terminal (the lane is closed) and must never be incremented, or
+        // the anchor would resurrect the lane.
+        let one_more = |live: usize| if live == 0 { None } else { live.checked_add(1) };
         #[cfg(not(loom))]
-        let updated = lane
+        let updated = lanes
             .senders
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                // Conditional: succeed only while the count is nonzero — a
-                // zero count is terminal (the lane is closed) and must never
-                // be incremented, or the anchor would resurrect the lane.
-                if n == 0 { None } else { n.checked_add(1) }
-            });
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, one_more);
         #[cfg(loom)]
-        let updated = lane
+        let updated = lanes
             .senders
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                if n == 0 { None } else { n.checked_add(1) }
-            });
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more);
         updated.ok()?;
-        Some(UserSender { lane })
+        Some(UserSender {
+            lanes,
+            priority: self.priority,
+        })
     }
 
     /// Enqueue a user message through a temporary live sender, awaiting
@@ -1659,18 +2108,18 @@ impl<U> UserAnchor<U> {
         sender.try_send(item)
     }
 
-    /// Observe point-in-time user-lane occupancy without acquiring a live
-    /// sender permit.
+    /// Observe point-in-time occupancy of this anchor's lane without acquiring
+    /// a live sender permit.
     ///
     /// Returns `None` once all [`UserSender`] handles and the [`Consumer`] have
-    /// been dropped and the lane has been reclaimed.
+    /// been dropped and the lanes have been reclaimed.
     #[must_use]
     pub fn occupancy(&self) -> Option<UserOccupancy> {
         #[cfg(not(loom))]
-        let lane = self.lane.upgrade()?;
+        let lanes = self.lanes.upgrade()?;
         #[cfg(loom)]
-        let lane = self.lane.clone();
-        Some(lane.occupancy())
+        let lanes = self.lanes.clone();
+        Some(lanes.ring(self.priority).occupancy())
     }
 }
 
@@ -1726,17 +2175,140 @@ macro_rules! pop_control {
     }};
 }
 
-/// The single consumer that merges the two lanes.
+/// The control aging window in force outside and inside control debt.
+struct ControlWindow {
+    aging: NonZeroUsize,
+    /// `ControlDebt` with its aging cap already widened to
+    /// `max(debt.aging, control_aging)`.
+    debt: Option<ControlDebt>,
+}
+
+/// Consumer-local scheduling state: the configured caps and the streaks they
+/// are compared with.
+struct Fairness {
+    /// `None` = control strictly outranks both user lanes.
+    control: Option<ControlWindow>,
+    /// `None` = the high lane strictly outranks the normal lane.
+    high_aging: Option<NonZeroUsize>,
+    /// Consecutive control dequeues since the last user slot was served. Each
+    /// one consumed a distinct control ticket and tickets stay below
+    /// [`MAX_TICKETS`], so counting needs no cap to rule out overflow.
+    control_streak: u64,
+    /// High dequeues since the last normal dequeue; never exceeds `high_aging`.
+    /// A control dequeue leaves it alone: resetting it there would let
+    /// `C H C H …` starve the normal lane.
+    high_streak: usize,
+}
+
+impl Fairness {
+    fn new(cfg: &Config) -> Self {
+        let control = cfg.control_aging.map(|aging| ControlWindow {
+            aging,
+            debt: cfg.control_debt.map(|debt| ControlDebt {
+                depth: debt.depth,
+                aging: debt.aging.max(aging),
+            }),
+        });
+        Self {
+            control,
+            high_aging: cfg.high.and_then(|lane| lane.aging),
+            control_streak: 0,
+            high_streak: 0,
+        }
+    }
+
+    /// True when the next slot belongs to a waiting user item. `control_depth`
+    /// is sampled only once the undebted window is spent.
+    #[inline]
+    fn user_is_due(&self, control_depth: impl FnOnce() -> u64) -> bool {
+        self.control.as_ref().is_some_and(|window| {
+            self.control_streak >= window.aging.get() as u64
+                && window.debt.is_none_or(|debt| {
+                    self.control_streak >= debt.aging.get() as u64
+                        || control_depth() < debt.depth.get() as u64
+                })
+        })
+    }
+
+    /// True when the next user slot belongs to a waiting normal item.
+    #[inline]
+    fn normal_is_due(&self) -> bool {
+        self.high_aging
+            .is_some_and(|cap| self.high_streak >= cap.get())
+    }
+
+    #[inline]
+    const fn note_control(&mut self) {
+        self.control_streak += 1;
+    }
+
+    #[inline]
+    fn note_high(&mut self) {
+        self.control_streak = 0;
+        if self
+            .high_aging
+            .is_some_and(|cap| self.high_streak < cap.get())
+        {
+            self.high_streak += 1;
+        }
+    }
+
+    /// A normal item or the end-marker took the user slot.
+    #[inline]
+    fn note_normal_or_closed(&mut self) {
+        self.control_streak = 0;
+        self.high_streak = 0;
+    }
+}
+
+/// The exact ticket cutoffs of one teardown across every lane.
+struct TeardownCut {
+    control: u64,
+    high: Option<u64>,
+    normal: u64,
+}
+
+/// Runs wake calls so that a panicking waker cannot suppress a later one.
+struct IsolatedWakes {
+    first_panic: Option<Box<dyn Any + Send>>,
+}
+
+impl IsolatedWakes {
+    const fn new() -> Self {
+        Self { first_panic: None }
+    }
+
+    fn run(&mut self, wake: impl FnOnce()) {
+        let Err(payload) = catch_unwind(AssertUnwindSafe(wake)) else {
+            return;
+        };
+        if self.first_panic.is_none() {
+            self.first_panic = Some(payload);
+        } else if let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            // A secondary panic payload can itself panic on drop.
+            forget(drop_panic);
+        }
+    }
+
+    /// Continue the first panic, if any wake call panicked.
+    fn propagate(self) {
+        if let Some(payload) = self.first_panic {
+            resume_unwind(payload);
+        }
+    }
+}
+
+/// The single consumer that merges the control lane and the user lanes.
 pub struct Consumer<C, U> {
     ctl: Arc<ControlLane<C>>,
-    usr: Arc<UserLane<U>>,
-    /// Original retained until its dequeue wake calls return successfully.
-    retained_user: Option<U>,
+    usr: Arc<UserLanes<U>>,
+    /// Item read out of the normal ring whose dequeue wakes have not returned.
+    retained_normal: Option<U>,
+    /// The same for the high ring. One slot per ring keeps an item on its own
+    /// lane when a wake panics and the next user slot serves the other ring.
+    retained_high: Option<U>,
     core: Arc<Core>,
-    aging_cap: usize,
-    /// Consecutive control dequeues since the last user dequeue (the aging
-    /// streak; never exceeds `aging_cap`).
-    consec_control: usize,
+    fairness: Fairness,
     /// Consumer-side control pop ticket (plain counter, no atomic).
     ctl_head: u64,
     /// Block containing `ctl_head`; consumer-only. Blocks strictly behind
@@ -1758,296 +2330,174 @@ impl<C, U> Unpin for Consumer<C, U> {}
 // consumer holds an `Arc<ControlLane<C>>`).
 unsafe impl<C: Send, U: Send> Send for Consumer<C, U> {}
 
+/// Dequeue one user item in lane order and RETURN it from the enclosing
+/// function; falls through when no user lane has one. Each ring pops through
+/// its own retained slot, so the tag is always the lane the item was sent on.
+///
+/// This and the two macros below return from the call site instead of yielding
+/// an `Option<Received<C, U>>`: moving that value through helper calls cost
+/// about 1 ns per receive (measured against 0.1.8).
+macro_rules! return_user_item {
+    ($slf:ident) => {
+        if let Some(high) = &$slf.usr.high {
+            if $slf.fairness.normal_is_due()
+                && let Some(item) = $slf.usr.normal.pop(&mut $slf.retained_normal)
+            {
+                $slf.fairness.note_normal_or_closed();
+                return Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item,
+                });
+            }
+            if let Some(item) = high.pop(&mut $slf.retained_high) {
+                $slf.fairness.note_high();
+                return Some(Received::User {
+                    priority: UserPriority::High,
+                    item,
+                });
+            }
+        }
+        if let Some(item) = $slf.usr.normal.pop(&mut $slf.retained_normal) {
+            $slf.fairness.note_normal_or_closed();
+            return Some(Received::User {
+                priority: UserPriority::Normal,
+                item,
+            });
+        }
+    };
+}
+
+/// Serve one user slot: return a user item, or the one-shot end-marker once
+/// both rings are drained and TERMINALLY closed; otherwise fall through.
+/// `closed()` is monotone (a zero sender count can never rise again), so a
+/// stale read can only delay the marker a loop turn, never fire it early.
+macro_rules! return_user_slot {
+    ($slf:ident) => {{
+        return_user_item!($slf);
+        if !$slf.usr_closed_reported && $slf.usr.closed() {
+            // The `closed()` read (Acquire) synchronizes with the last sender's
+            // `fetch_sub(Release)`, so every item published to either ring
+            // before that decrement is visible now — re-pop once before
+            // declaring the end-marker, so a delivery racing the last drop
+            // cannot publish an item AFTER it. A zero sender count is terminal
+            // (the anchor's conditional increment refuses it), so one re-pop
+            // exhausts the possibilities.
+            return_user_item!($slf);
+            $slf.usr_closed_reported = true;
+            $slf.fairness.note_normal_or_closed();
+            return Some(Received::UserLaneClosed);
+        }
+    }};
+}
+
+/// One pass of the dequeue policy: a due user slot, then control, then a user
+/// slot. Falls through when every lane was observed empty. Takes the consumer
+/// identifier so it can run while a `Notified` registration borrows `core`.
+macro_rules! return_next_ready {
+    ($slf:ident) => {{
+        if $slf
+            .fairness
+            .user_is_due(|| $slf.ctl.depth_from($slf.ctl_head))
+        {
+            return_user_slot!($slf);
+        }
+        if let Some(c) = pop_control!($slf) {
+            $slf.fairness.note_control();
+            return Some(Received::Control(c));
+        }
+        return_user_slot!($slf);
+    }};
+}
+
 impl<C, U> Consumer<C, U> {
     /// Receive the next item.
     ///
-    /// Returns `None` once both lanes are closed and empty.
+    /// Returns `None` once every lane is closed and empty.
     ///
-    /// POLICY: strict control-first priority with an anti-starvation aging
-    /// cap. Control is dequeued before any waiting user (P1, overtake); after
-    /// `aging_cap` consecutive control dequeues one waiting user is forced
-    /// through (P3 under flood). Users reset the streak; a cap of 0 disables
-    /// aging entirely.
+    /// POLICY: control first, then [`UserPriority::High`], then
+    /// [`UserPriority::Normal`], with an optional aging cap at each step (see
+    /// the crate documentation for the resulting bounds). After
+    /// [`Config::with_control_aging`] consecutive control dequeues one waiting
+    /// user item is forced through; [`ControlDebt`] widens that window while
+    /// the control backlog is deep. After [`HighLane::with_aging`] high
+    /// dequeues the next user slot goes to a waiting normal item. A forced slot
+    /// that finds its lane empty falls through and stays due.
     ///
-    /// Once every `UserSender` is gone AND the ring is drained, the user
-    /// stream's one-shot end-marker ([`Received::UserLaneClosed`]) is
-    /// delivered through the same path a user item takes — control keeps its
-    /// priority over it, aging forces it through exactly as for users, and
-    /// it resets the streak (it IS the user stream's end-marker).
+    /// Once every [`UserSender`] is gone AND both rings are drained, the
+    /// one-shot end-marker ([`Received::UserLaneClosed`]) takes a user slot:
+    /// control keeps its priority over it, aging forces it through exactly as
+    /// for a user item, and it resets both streaks.
     #[cfg(not(loom))]
     pub async fn recv(&mut self) -> Option<Received<C, U>> {
-        // Split borrows: lanes + streak + latch + control cursor are disjoint fields.
-        let usr = &self.usr;
-        let retained_user = &mut self.retained_user;
-        let core = &self.core;
-        let aging_cap = self.aging_cap;
-        let streak = &mut self.consec_control;
-        let leg_reported = &mut self.usr_closed_reported;
-
-        macro_rules! take_control {
-            ($c:expr) => {{
-                // Guarded increment: streak never exceeds the cap, so it
-                // cannot overflow.
-                if aging_cap != 0 && *streak < aging_cap {
-                    *streak += 1;
-                }
-                return Some(Received::Control($c));
-            }};
-        }
-        macro_rules! take_user {
-            ($u:expr) => {{
-                *streak = 0;
-                return Some(Received::User($u));
-            }};
-        }
-        macro_rules! take_leg {
-            () => {{
-                // The user stream's end-marker takes the user slot: it
-                // resets the aging streak exactly as a user item would.
-                *leg_reported = true;
-                *streak = 0;
-                return Some(Received::UserLaneClosed);
-            }};
-        }
-        // User-pop site, leg-aware: a drained ring whose lane is TERMINALLY
-        // closed yields the one-shot end-marker instead of a plain miss.
-        // `closed()` is monotone (a zero sender count can never rise again),
-        // so a stale read can only delay the leg a loop turn, never fire it
-        // early.
-        macro_rules! pop_user_or_leg {
-            () => {
-                match usr.pop(retained_user) {
-                    Some(u) => take_user!(u),
-                    None if !*leg_reported && usr.closed() => {
-                        // The `closed()` read (Acquire) synchronizes with
-                        // the last sender's `fetch_sub(Release)`, so every
-                        // item published before that decrement is visible
-                        // now — re-pop once before declaring the end-marker,
-                        // so a delivery racing the last drop cannot publish
-                        // an item AFTER it. A zero sender count is terminal
-                        // (the anchor's conditional increment refuses it), so
-                        // one re-pop exhausts the possibilities.
-                        match usr.pop(retained_user) {
-                            Some(u) => take_user!(u),
-                            None => take_leg!(),
-                        }
-                    }
-                    None => {}
-                }
-            };
-        }
-
         loop {
-            // Aging safety net: the streak reached the cap and a user is
-            // waiting — serve it before any more control. The end-marker is
-            // forced through here exactly as a user item.
-            if aging_cap != 0 && *streak >= aging_cap {
-                pop_user_or_leg!();
-            }
-            if let Some(c) = pop_control!(self) {
-                take_control!(c);
-            }
-            pop_user_or_leg!();
-
-            let ctl_closed = self.ctl.closed();
-            let usr_closed = usr.closed();
-            if ctl_closed && usr_closed {
-                // Both lanes closed: no item can arrive anymore. Sweep TWICE:
+            return_next_ready!(self);
+            if self.ctl.closed() && self.usr.closed() {
+                // Every lane closed: no item can arrive anymore. Sweep TWICE:
                 // items pushed by departing senders are visible here via the
                 // `senders` RMW release chain; under loom's (deliberately
                 // over-approximating) visibility model a single read may
                 // still come back stale, and a stale read cannot repeat
                 // within one activation. The second pass is free on
                 // hardware — it happens once per channel, at teardown.
-                // The user pops are leg-aware: the end-marker (delivered
-                // already if the user lane died first) is not re-fired, and
-                // a stale `closed()` read that delayed it is caught here.
-                if let Some(c) = pop_control!(self) {
-                    take_control!(c);
-                }
-                pop_user_or_leg!();
-                if let Some(c) = pop_control!(self) {
-                    take_control!(c);
-                }
-                pop_user_or_leg!();
+                return_next_ready!(self);
+                return_next_ready!(self);
                 return None;
             }
 
             // Register before rechecking: a concurrent publication or
             // last-sender drop wakes this registration or leaves a permit.
-            let notified = core.notify.notified();
+            // The end-marker is observable from this path too, so the consumer
+            // never parks on dead user lanes.
+            let notified = self.core.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            if let Some(c) = pop_control!(self) {
-                take_control!(c);
-            }
-            match usr.pop(retained_user) {
-                Some(u) => {
-                    take_user!(u);
-                }
-                // The leg must be observable from the PARKED path too: the
-                // last-sender drop wakes this registration, and the
-                // re-check delivers the end-marker instead of parking on a
-                // dead user lane. Same re-pop discipline as
-                // `pop_user_or_leg!`: the `closed()` read (Acquire)
-                // synchronizes with the last sender's `fetch_sub(Release)`,
-                // so an item published before that decrement is visible now
-                // — re-pop once so a delivery racing the drop cannot land
-                // an item AFTER the end-marker.
-                None if !*leg_reported && usr.closed() => {
-                    if let Some(u) = usr.pop(retained_user) {
-                        take_user!(u);
-                    }
-                    take_leg!();
-                }
-                None => {}
-            }
-            if self.ctl.closed() && usr.closed() {
+            return_next_ready!(self);
+            if self.ctl.closed() && self.usr.closed() {
                 continue; // loop around to the sweep-and-`None` path
             }
-            // Release one parked producer before sleeping: with the strided
-            // in-pop notifications, this guarantees a producer
-            // parked on a just-drained ring is always woken (its push then
-            // wakes us via the consumer notification).
-            usr.release_one_waiter();
             notified.await;
         }
     }
 
     /// Blocking twin of `recv`, compiled ONLY under `cfg(loom)`: the same
-    /// policy loop and consumer registration protocol, with the
+    /// policy pass and consumer registration protocol, with the
     /// sync `Notify` stand-in's `wait()` in place of the `Notified`
     /// future. Drives the loom model in `tests/loom.rs`.
     #[cfg(loom)]
     #[doc(hidden)]
     pub fn recv_blocking(&mut self) -> Option<Received<C, U>> {
-        let usr = &self.usr;
-        let retained_user = &mut self.retained_user;
-        let core = &self.core;
-        let aging_cap = self.aging_cap;
-        let streak = &mut self.consec_control;
-        let leg_reported = &mut self.usr_closed_reported;
-
-        macro_rules! take_control {
-            ($c:expr) => {{
-                if aging_cap != 0 && *streak < aging_cap {
-                    *streak += 1;
-                }
-                return Some(Received::Control($c));
-            }};
-        }
-        macro_rules! take_user {
-            ($u:expr) => {{
-                *streak = 0;
-                return Some(Received::User($u));
-            }};
-        }
-        macro_rules! take_leg {
-            () => {{
-                *leg_reported = true;
-                *streak = 0;
-                return Some(Received::UserLaneClosed);
-            }};
-        }
-        // See the async `recv`: a drained, terminally closed user lane
-        // yields its one-shot end-marker at every user-pop site.
-        macro_rules! pop_user_or_leg {
-            () => {
-                match usr.pop(retained_user) {
-                    Some(u) => take_user!(u),
-                    None if !*leg_reported && usr.closed() => {
-                        // The `closed()` read (Acquire) synchronizes with
-                        // the last sender's `fetch_sub(Release)`, so every
-                        // item published before that decrement is visible
-                        // now — re-pop once before declaring the end-marker,
-                        // so a delivery racing the last drop cannot publish
-                        // an item AFTER it. A zero sender count is terminal
-                        // (the anchor's conditional increment refuses it), so
-                        // one re-pop exhausts the possibilities.
-                        match usr.pop(retained_user) {
-                            Some(u) => take_user!(u),
-                            None => take_leg!(),
-                        }
-                    }
-                    None => {}
-                }
-            };
-        }
-
         loop {
-            if aging_cap != 0 && *streak >= aging_cap {
-                pop_user_or_leg!();
-            }
-            if let Some(c) = pop_control!(self) {
-                take_control!(c);
-            }
-            pop_user_or_leg!();
-
-            let ctl_closed = self.ctl.closed();
-            let usr_closed = usr.closed();
-            if ctl_closed && usr_closed {
-                // Both lanes closed. Synchronize with the departing
-                // senders' notification locks so their publishes are visible
-                // to the sweep (loom's visibility model does not honor the
-                // atomic release chain alone); then sweep TWICE (see the
-                // async `recv` for why). The sync point also publishes the
-                // final `senders` decrement, so the leg-aware user pops
-                // below observe the closure.
-                core.notify.sync_point();
-                if let Some(c) = pop_control!(self) {
-                    take_control!(c);
-                }
-                pop_user_or_leg!();
-                if let Some(c) = pop_control!(self) {
-                    take_control!(c);
-                }
-                pop_user_or_leg!();
+            return_next_ready!(self);
+            if self.ctl.closed() && self.usr.closed() {
+                // Synchronize with the departing senders' notification locks so
+                // their publishes are visible to the sweep (loom's visibility
+                // model does not honor the atomic release chain alone); then
+                // sweep TWICE (see the async `recv` for why). The sync point
+                // also publishes the final `senders` decrement, so the user
+                // slots below observe the closure.
+                self.core.notify.sync_point();
+                return_next_ready!(self);
+                return_next_ready!(self);
                 return None;
             }
 
             // Register before rechecking, matching the async consumer.
-            core.notify.enable();
+            self.core.notify.enable();
 
-            if let Some(c) = pop_control!(self) {
-                take_control!(c);
-            }
-            match usr.pop(retained_user) {
-                Some(u) => {
-                    take_user!(u);
-                }
-                // The leg must be observable from the PARKED path too: the
-                // last-sender drop wakes this registration, and the
-                // re-check delivers the end-marker instead of parking on a
-                // dead user lane. Same re-pop discipline as
-                // `pop_user_or_leg!` (see the async `recv`).
-                None if !*leg_reported && usr.closed() => {
-                    if let Some(u) = usr.pop(retained_user) {
-                        take_user!(u);
-                    }
-                    take_leg!();
-                }
-                None => {}
-            }
-            if self.ctl.closed() && usr.closed() {
+            return_next_ready!(self);
+            if self.ctl.closed() && self.usr.closed() {
                 continue;
             }
-            usr.release_one_waiter();
-            core.notify.wait();
+            self.core.notify.wait();
         }
     }
 
-    /// Receive the next CONTROL item only, never consuming the user lane.
+    /// Receive the next CONTROL item only, never consuming a user lane.
     /// `None` once the control lane is closed and drained. Cancel-safe under
     /// the same registration protocol as `recv`; a user-lane push may cause a
     /// spurious wake (one extra loop turn), never a lost wakeup and never a
-    /// consumed user item.
-    ///
-    /// This path consumes no user items, so it must NOT call
-    /// `usr.release_one_waiter()`: releasing a producer parked on a full ring
-    /// would just re-park it — and the semantics WANT user producers to stay
-    /// parked while the process is parked-for-restart (that is the
-    /// backpressure). The aging streak (`consec_control`) is untouched.
+    /// consumed user item. The fairness streaks are untouched.
     #[cfg(not(loom))]
     pub async fn recv_control(&mut self) -> Option<C> {
         let core = &self.core;
@@ -2121,19 +2571,23 @@ impl<C, U> Consumer<C, U> {
         }
     }
 
-    /// Observe point-in-time user-lane occupancy from the consumer side.
+    /// Observe point-in-time occupancy of every lane from the consumer side.
     #[must_use]
-    pub fn occupancy(&self) -> UserOccupancy {
-        self.usr.occupancy()
+    pub fn occupancy(&self) -> LaneOccupancy {
+        LaneOccupancy {
+            normal: self.usr.normal.occupancy(),
+            high: self.usr.high.as_ref().map(Ring::occupancy),
+            control_depth: self.ctl.depth_from(self.ctl_head),
+        }
     }
 
-    /// Consume the consumer and return everything still queued on both lanes,
-    /// in FIFO order (P6 teardown seam).
+    /// Consume the consumer and return everything still queued on every lane,
+    /// in FIFO order within each lane (P6 teardown seam).
     ///
     /// # Teardown cut
     ///
-    /// Establishes an explicit linearizable teardown cut across both lanes:
-    /// under `Core::teardown_cut`, ticket allocation on both lanes is sealed
+    /// Establishes one explicit linearizable teardown cut across every lane:
+    /// under `Core::teardown_cut`, ticket allocation on every lane is sealed
     /// and every already-reserved unread slot up to each cutoff is atomically
     /// finalized to published or cancelled BEFORE `consumer_gone` becomes
     /// observable to any caller. Every acknowledged, unread item from a direct
@@ -2144,20 +2598,38 @@ impl<C, U> Consumer<C, U> {
     /// [`ControlSender::send_map`] for the post-conversion mapping exception).
     #[must_use]
     pub fn drain(mut self) -> Drained<C, U> {
-        let mut control = Vec::new();
-        let mut user = Vec::new();
-        if let Some((ctl_cut_tail, usr_cut_tail)) = self.seal_and_cut_in_place() {
-            // Notify waiters BEFORE moving published items out of the lanes so
-            // a panicking foreign waker keeps queued originals owned by their
-            // lanes until all lane handles drop.
-            self.notify_teardown();
-            self.collect_cut_control(ctl_cut_tail, &mut control);
-            self.collect_cut_user(usr_cut_tail, &mut user);
+        let Some(cut) = self.seal_and_cut_in_place() else {
+            return Drained {
+                control: Vec::new(),
+                high: Vec::new(),
+                normal: Vec::new(),
+            };
+        };
+        // Notify waiters BEFORE moving published items out of the lanes so
+        // a panicking foreign waker keeps queued originals owned by their
+        // lanes until all lane handles drop.
+        self.notify_teardown();
+        let control = self.collect_cut_control(cut.control);
+        let high = self
+            .usr
+            .high
+            .as_ref()
+            .zip(cut.high)
+            .map_or_else(Vec::new, |(ring, cut_tail)| {
+                ring.collect_cut(cut_tail, &mut self.retained_high)
+            });
+        let normal = self
+            .usr
+            .normal
+            .collect_cut(cut.normal, &mut self.retained_normal);
+        Drained {
+            control,
+            high,
+            normal,
         }
-        Drained { control, user }
     }
 
-    fn seal_and_cut_in_place(&self) -> Option<(u64, u64)> {
+    fn seal_and_cut_in_place(&self) -> Option<TeardownCut> {
         let _cut = self
             .core
             .teardown_cut
@@ -2166,12 +2638,18 @@ impl<C, U> Consumer<C, U> {
         if self.core.consumer_gone.load(Ordering::Relaxed) {
             return None;
         }
-        let ctl_cut_tail = self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
-        let usr_cut_tail = self.usr.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED;
-        self.cut_control_in_place(ctl_cut_tail);
-        self.cut_user_in_place(usr_cut_tail);
+        let cut = TeardownCut {
+            control: self.ctl.tail.fetch_or(TAIL_CLOSED, Ordering::AcqRel) & !TAIL_CLOSED,
+            high: self.usr.high.as_ref().map(Ring::seal),
+            normal: self.usr.normal.seal(),
+        };
+        self.cut_control_in_place(cut.control);
+        if let Some((ring, cut_tail)) = self.usr.high.as_ref().zip(cut.high) {
+            ring.cut_in_place(cut_tail);
+        }
+        self.usr.normal.cut_in_place(cut.normal);
         self.core.consumer_gone.store(true, Ordering::Release);
-        Some((ctl_cut_tail, usr_cut_tail))
+        Some(cut)
     }
 
     fn ensure_next_control_block(block: *mut CBlock<C>) -> *mut CBlock<C> {
@@ -2225,7 +2703,8 @@ impl<C, U> Consumer<C, U> {
         clippy::cast_possible_truncation,
         reason = "`pos % CBLOCK_U64` is strictly bounded by `CBLOCK` (<= 64)"
     )]
-    fn collect_cut_control(&mut self, cut_tail: u64, control: &mut Vec<C>) {
+    fn collect_cut_control(&mut self, cut_tail: u64) -> Vec<C> {
+        let mut control = Vec::new();
         let mut pos = self.ctl_head;
         let mut block = self.ctl_block;
         while pos < cut_tail {
@@ -2247,54 +2726,10 @@ impl<C, U> Consumer<C, U> {
         self.ctl_head = cut_tail;
         self.ctl_block = block;
         self.ctl.consumed.store(cut_tail, Ordering::Release);
+        control
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
-    )]
-    fn cut_user_in_place(&self, cut_tail: u64) {
-        let head = self.usr.head.load(Ordering::Relaxed);
-        let mask = self.usr.mask();
-        for pos in head..cut_tail {
-            // SAFETY: `(pos as usize) & mask` is always in bounds.
-            let slot = unsafe { self.usr.ring.get_unchecked((pos as usize) & mask) };
-            let pos32 = pos as u32;
-            if let Err(actual) = slot.seq.compare_exchange(
-                pos32,
-                pos32.wrapping_sub(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                debug_assert_eq!(actual, pos32.wrapping_add(1));
-            }
-        }
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "ticket arithmetic intentionally operates modulo 2^32; channel() bounds the live window"
-    )]
-    fn collect_cut_user(&mut self, cut_tail: u64, user: &mut Vec<U>) {
-        user.extend(self.retained_user.take());
-        let head = self.usr.head.load(Ordering::Relaxed);
-        let mask = self.usr.mask();
-        for pos in head..cut_tail {
-            // SAFETY: `(pos as usize) & mask` is always in bounds.
-            let slot = unsafe { self.usr.ring.get_unchecked((pos as usize) & mask) };
-            let pos32 = pos as u32;
-            if slot.seq.load(Ordering::Acquire) == pos32.wrapping_add(1) {
-                // SAFETY: `pos32 + 1` (Acquire) orders the producer's write
-                // before this read; exclusive consumer after cut.
-                let v = unsafe { slot.val.get().read().assume_init() };
-                slot.seq.store(pos32.wrapping_sub(1), Ordering::Release);
-                user.push(v);
-            }
-        }
-        self.usr.head.store(cut_tail, Ordering::Relaxed);
-    }
-
-    /// Idempotent teardown: seal both lanes' ticket counters, cancel any
+    /// Idempotent teardown: seal every lane's ticket counter, cancel any
     /// reserved-but-unpublished slots while leaving published tail items for
     /// lane `Drop`, publish `consumer_gone`, then wake parked senders/observers.
     fn teardown(&mut self) {
@@ -2304,25 +2739,13 @@ impl<C, U> Consumer<C, U> {
     }
 
     fn notify_teardown(&self) {
-        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-
-        let notifications = [
-            catch_unwind(AssertUnwindSafe(|| self.usr.send_notify.notify_waiters())),
-            catch_unwind(AssertUnwindSafe(|| {
-                self.usr.capacity_notify.notify_waiters()
-            })),
-            catch_unwind(AssertUnwindSafe(|| self.core.notify.notify_one())),
-        ];
-        let mut panics = notifications.into_iter().filter_map(Result::err);
-        if let Some(first) = panics.next() {
-            for payload in panics {
-                // A secondary panic payload can itself panic on drop.
-                if let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                    std::mem::forget(drop_panic);
-                }
-            }
-            resume_unwind(first);
+        let mut wakes = IsolatedWakes::new();
+        for ring in self.usr.rings() {
+            wakes.run(|| ring.send_notify.notify_waiters());
+            wakes.run(|| ring.capacity_notify.notify_waiters());
         }
+        wakes.run(|| self.core.notify.notify_one());
+        wakes.propagate();
     }
 }
 
@@ -2332,42 +2755,58 @@ impl<C, U> Drop for Consumer<C, U> {
     }
 }
 
-/// Build a two-lane priority channel: an unbounded control lane and a bounded
-/// user lane feeding one [`Consumer`].
+/// Build a priority channel: an unbounded control lane and the configured
+/// bounded user lanes feeding one [`Consumer`].
+///
+/// ```
+/// use communication::{Channel, Config, HighLane, Received, UserPriority, channel};
+/// use std::num::NonZeroUsize;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// # tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+/// let capacity = NonZeroUsize::new(64).expect("64 is not zero");
+/// let aging = NonZeroUsize::new(8).expect("8 is not zero");
+/// let Channel { control, user, mut consumer } = channel::<&str, &str>(
+///     Config::new(1024)
+///         .with_control_aging(aging)
+///         .with_high_lane(HighLane::new(capacity).with_aging(aging)),
+/// );
+/// let urgent = user.high().expect("the high lane is provisioned");
+///
+/// user.send("routine").await?;
+/// urgent.send("urgent").await?;
+/// control.send("stop")?;
+///
+/// assert_eq!(consumer.recv().await, Some(Received::Control("stop")));
+/// assert_eq!(
+///     consumer.recv().await,
+///     Some(Received::User { priority: UserPriority::High, item: "urgent" })
+/// );
+/// assert_eq!(
+///     consumer.recv().await,
+///     Some(Received::User { priority: UserPriority::Normal, item: "routine" })
+/// );
+/// # Ok(())
+/// # })
+/// # }
+/// ```
 ///
 /// # Panics
 ///
-/// Panics when the rounded user capacity exceeds the live `u32` ticket window.
+/// Panics when a user lane's requested capacity exceeds `2^30`, the largest
+/// ring the live `u32` ticket window allows.
 #[must_use]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "capacity is asserted below the u32 ticket window before slot tickets are initialized"
-)]
-pub fn channel<C, U>(cfg: Config) -> (ControlSender<C>, UserSender<U>, Consumer<C, U>) {
-    // A capacity-0 (rendezvous) config is served by buffer slots: the FIFO
-    // and no-loss semantics are identical, and the send side still paces on
-    // the consumer taking items. The ring rounds capacity UP to a power of
-    // two with a floor of 2 — the Vyukov ticket for "free next cycle"
-    // (`pos + ring_len`) must be distinct from "published" (`pos + 1`),
-    // which collapses at ring_len == 1 — and the rounded size IS the
-    // effective capacity (in-ring backpressure).
-    let capacity = cfg.user_capacity.max(2).next_power_of_two();
-    assert!(
-        capacity < (1 << 31),
-        "user_capacity {capacity} exceeds the u32 ticket window"
-    );
-    let ring_len = capacity;
-    let ring = (0..ring_len)
-        .map(|i| Slot {
-            seq: AtomicU32::new(i as u32),
-            val: std::cell::UnsafeCell::new(MaybeUninit::uninit()),
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+pub fn channel<C, U>(cfg: Config) -> Channel<C, U> {
     let core = Arc::new(Core {
         notify: Notify::new(),
         consumer_gone: AtomicBool::new(false),
         teardown_cut: Mutex::new(()),
+    });
+    let usr = Arc::new(UserLanes {
+        normal: Ring::new(cfg.user_capacity),
+        high: cfg.high.map(|lane| Ring::new(lane.capacity.get())),
+        senders: AtomicUsize::new(1),
+        core: core.clone(),
     });
     let first_block = Box::into_raw(CBlock::new(0));
     let ctl = Arc::new(ControlLane {
@@ -2381,63 +2820,267 @@ pub fn channel<C, U>(cfg: Config) -> (ControlSender<C>, UserSender<U>, Consumer<
         abandoned_mapped: Mutex::new(Vec::new()),
         core: core.clone(),
     });
-    let usr = Arc::new(UserLane {
-        ring,
-        tail: AtomicU64::new(0),
-        head: AtomicU64::new(0),
-        send_notify: Notify::new(),
-        capacity_notify: Notify::new(),
-        senders: AtomicUsize::new(1),
-        core: core.clone(),
-    });
-    (
-        ControlSender { lane: ctl.clone() },
-        UserSender { lane: usr.clone() },
-        Consumer {
+    Channel {
+        control: ControlSender { lane: ctl.clone() },
+        user: UserSender {
+            lanes: usr.clone(),
+            priority: UserPriority::Normal,
+        },
+        consumer: Consumer {
             ctl,
             usr,
-            retained_user: None,
+            retained_normal: None,
+            retained_high: None,
             core,
-            aging_cap: cfg.aging_cap,
-            consec_control: 0,
+            fairness: Fairness::new(&cfg),
             ctl_head: 0,
             ctl_block: first_block,
             usr_closed_reported: false,
         },
-    )
+    }
 }
 
 /// Build an actor-oriented channel with affine admission ownership.
 ///
-/// The returned [`MailboxOwner`] is the sole durable user-lane sender.
-/// External addresses are restricted [`MailboxRef`]s and therefore neither
-/// keep the mailbox open, retain admission permits, nor resurrect the mailbox
-/// after retirement. Call
+/// The returned [`MailboxOwner`] is the sole durable sender for both user
+/// lanes. External addresses are restricted [`MailboxRef`]s and therefore
+/// neither keep the mailbox open, retain admission permits, nor resurrect the
+/// mailbox after retirement. Call
 /// [`MailboxOwner::close_admission`], continue receiving until
 /// [`Received::UserLaneClosed`], and finally drop the control sender when no
 /// further lifecycle traffic can arrive; [`Consumer::recv`] then drains to
 /// `None`.
-pub fn mailbox_channel<C, U>(
-    cfg: Config,
-) -> (
-    ControlSender<C>,
-    MailboxOwner<U>,
-    MailboxRef<U>,
-    Consumer<C, U>,
-) {
-    let (control, sender, consumer) = channel(cfg);
+///
+/// # Panics
+///
+/// Panics under the same capacity condition as [`channel`].
+pub fn mailbox_channel<C, U>(cfg: Config) -> Mailbox<C, U> {
+    let Channel {
+        control,
+        user,
+        consumer,
+    } = channel(cfg);
     let owner = MailboxOwner {
-        admission: Arc::new(Mutex::new(MailboxAdmission::Open(sender))),
+        admission: Arc::new(Mutex::new(MailboxAdmission::Open(user))),
+        has_high_lane: cfg.high.is_some(),
     };
     let actor_ref = owner.actor_ref();
-    (control, owner, actor_ref, consumer)
+    Mailbox {
+        control,
+        owner,
+        actor_ref,
+        consumer,
+    }
+}
+
+/// A parked producer is woken by the pops alone: the consumer here never parks
+/// and, in the partial-pop tests, never drains the ring.
+#[cfg(test)]
+mod parked_producer_wake_tests {
+    use super::{Channel, Config, Ordering, Received, UserPriority, channel};
+    #[cfg(not(loom))]
+    use std::pin::{Pin, pin};
+    #[cfg(not(loom))]
+    use std::sync::Arc;
+    #[cfg(not(loom))]
+    use std::sync::atomic::AtomicUsize;
+    #[cfg(not(loom))]
+    use std::task::{Context, Poll, Wake, Waker};
+
+    const fn normal(item: u32) -> Option<Received<(), u32>> {
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item,
+        })
+    }
+
+    #[cfg(loom)]
+    #[test]
+    fn parked_producer_finishes_while_the_consumer_never_parks() {
+        // The consumer blocks only on the producer's exit, so a schedule that
+        // leaves the producer parked on the dry ring is a deadlock.
+        loom::model(|| {
+            let Channel {
+                control: _control,
+                user,
+                mut consumer,
+            } = channel::<(), u32>(Config::new(2));
+            user.try_send(0).unwrap();
+            assert_eq!(consumer.recv_blocking(), normal(0));
+            user.try_send(1).unwrap();
+            user.try_send(2).unwrap();
+            let sender = user.clone();
+            let producer = loom::thread::spawn(move || sender.send_blocking(3).unwrap());
+            assert_eq!(consumer.recv_blocking(), normal(1));
+            assert_eq!(consumer.recv_blocking(), normal(2));
+            producer.join().unwrap();
+            assert_eq!(consumer.recv_blocking(), normal(3));
+        });
+    }
+
+    #[cfg(loom)]
+    #[test]
+    fn each_partial_pop_admits_one_of_two_parked_producers() {
+        // Between pops the consumer blocks only on one producer's
+        // acknowledgement, with an item still queued. A schedule in which a pop
+        // frees a slot that no producer is woken for is a deadlock.
+        loom::model(|| {
+            let Channel {
+                control: _control,
+                user,
+                mut consumer,
+            } = channel::<(), u32>(Config::new(2));
+            user.try_send(0).unwrap();
+            assert_eq!(consumer.recv_blocking(), normal(0));
+            user.try_send(1).unwrap();
+            user.try_send(2).unwrap();
+            let (admitted, acknowledged) = loom::sync::mpsc::channel();
+            let producers = [3, 4].map(|item| {
+                let sender = user.clone();
+                let admitted = admitted.clone();
+                loom::thread::spawn(move || {
+                    sender.send_blocking(item).unwrap();
+                    admitted.send(item).unwrap();
+                })
+            });
+
+            assert_eq!(consumer.recv_blocking(), normal(1));
+            let first = acknowledged.recv().unwrap();
+            assert_eq!(consumer.recv_blocking(), normal(2));
+            let second = acknowledged.recv().unwrap();
+            assert_eq!(first + second, 7);
+            for producer in producers {
+                producer.join().unwrap();
+            }
+            assert_eq!(consumer.recv_blocking(), normal(first));
+            assert_eq!(consumer.recv_blocking(), normal(second));
+            assert_eq!(user.lanes.normal.parked_senders.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[cfg(not(loom))]
+    struct Wakes(AtomicUsize);
+
+    #[cfg(not(loom))]
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn a_cancelled_send_passes_its_wake_to_the_next_parked_producer() {
+        let Channel {
+            control: _control,
+            user,
+            mut consumer,
+        } = channel::<(), u32>(Config::new(2));
+        user.try_send(0).unwrap();
+        user.try_send(1).unwrap();
+        let parked = || user.lanes.normal.parked_senders.load(Ordering::SeqCst);
+
+        let wakes = [(); 2].map(|()| Arc::new(Wakes(AtomicUsize::new(0))));
+        let counts = || wakes.each_ref().map(|wake| wake.0.load(Ordering::Relaxed));
+        let mut cancelled = Box::pin(user.send(2));
+        let mut survivor = Box::pin(user.send(3));
+        let [first, second] = wakes.each_ref().map(|wake| Waker::from(wake.clone()));
+        assert!(
+            cancelled
+                .as_mut()
+                .poll(&mut Context::from_waker(&first))
+                .is_pending()
+        );
+        assert!(
+            survivor
+                .as_mut()
+                .poll(&mut Context::from_waker(&second))
+                .is_pending()
+        );
+        assert_eq!(parked(), 2);
+
+        assert_eq!(
+            pin!(consumer.recv())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(normal(0))
+        );
+        assert_eq!(counts(), [1, 0]);
+        drop(cancelled);
+        assert_eq!((counts(), parked()), ([1, 1], 1));
+        assert!(matches!(
+            survivor.as_mut().poll(&mut Context::from_waker(&second)),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(parked(), 0);
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn a_pop_with_no_parked_producer_stores_no_permit() {
+        let Channel {
+            control: _control,
+            user,
+            mut consumer,
+        } = channel::<(), u32>(Config::new(2));
+        user.try_send(0).unwrap();
+        assert_eq!(
+            pin!(consumer.recv())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(normal(0))
+        );
+        let mut registration = pin!(user.lanes.normal.send_notify.notified());
+        assert!(!registration.as_mut().enable());
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn each_pop_wakes_the_next_parked_producer() {
+        let Channel {
+            control: _control,
+            user,
+            mut consumer,
+        } = channel::<(), u32>(Config::new(2));
+        let mut pop = || {
+            pin!(consumer.recv())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        };
+        user.try_send(0).unwrap();
+        assert_eq!(pop(), Poll::Ready(normal(0)));
+        user.try_send(1).unwrap();
+        user.try_send(2).unwrap();
+
+        let wakes = [(); 3].map(|()| Arc::new(Wakes(AtomicUsize::new(0))));
+        let counts = || wakes.each_ref().map(|wake| wake.0.load(Ordering::Relaxed));
+        let mut sends = [3, 4, 5].map(|item| Box::pin(user.send(item)));
+        let poll_send = |send: Pin<&mut _>, wake: &Arc<Wakes>| {
+            Future::poll(send, &mut Context::from_waker(&Waker::from(wake.clone())))
+        };
+        for (send, wake) in sends.iter_mut().zip(&wakes) {
+            assert!(poll_send(send.as_mut(), wake).is_pending());
+        }
+        assert_eq!(counts(), [0, 0, 0]);
+
+        assert_eq!(pop(), Poll::Ready(normal(1)));
+        assert_eq!(counts(), [1, 0, 0], "one slot is free");
+        assert_eq!(pop(), Poll::Ready(normal(2)));
+        for (woken, expected) in [[1, 1, 0], [1, 1, 1], [1, 1, 1]].into_iter().enumerate() {
+            assert_eq!(counts(), expected);
+            let sent = poll_send(sends[woken].as_mut(), &wakes[woken]);
+            assert!(matches!(sent, Poll::Ready(Ok(()))));
+            let item = u32::try_from(woken).unwrap() + 3;
+            assert_eq!(pop(), Poll::Ready(normal(item)));
+        }
+    }
 }
 
 #[cfg(test)]
 mod mailbox_admission_tests {
     #[cfg(loom)]
-    use super::{Capacity, MailboxAdmission, MailboxRef, Received};
-    use super::{Config, TrySendError, mailbox_channel};
+    use super::{Capacity, MailboxAdmission, MailboxRef, Received, UserPriority};
+    use super::{Config, Mailbox, TrySendError, mailbox_channel};
     #[cfg(loom)]
     use loom::{model, thread};
     #[cfg(loom)]
@@ -2445,18 +3088,19 @@ mod mailbox_admission_tests {
 
     #[cfg(loom)]
     fn wait_for_capacity_in_model<U>(mailbox: &MailboxRef<U>) -> Capacity {
-        let lane = {
+        let lanes = {
             let admission = mailbox.admission.lock().unwrap();
             match &*admission {
-                MailboxAdmission::Open(sender) => sender.lane.clone(),
+                MailboxAdmission::Open(sender) => sender.lanes.clone(),
                 MailboxAdmission::Closed => return Capacity::Closed,
             }
         };
+        let ring = lanes.ring(mailbox.priority);
         loop {
-            let generation = lane.capacity_notify.broadcast_generation();
-            match mailbox.observe_capacity(&lane) {
+            let generation = ring.capacity_notify.broadcast_generation();
+            match mailbox.observe_capacity(&lanes) {
                 Poll::Ready(capacity) => return capacity,
-                Poll::Pending => lane.capacity_notify.wait_for_broadcast(generation),
+                Poll::Pending => ring.capacity_notify.wait_for_broadcast(generation),
             }
         }
     }
@@ -2465,8 +3109,12 @@ mod mailbox_admission_tests {
     #[test]
     fn capacity_model_dequeue_races_registration_without_an_extra_delivery() {
         model(|| {
-            let (control, owner, mailbox, mut receiver) =
-                mailbox_channel::<(), u32>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: mut receiver,
+            } = mailbox_channel::<(), u32>(Config::new(2));
             mailbox.try_send(11).unwrap();
             mailbox.try_send(13).unwrap();
             let observed = thread::spawn(move || wait_for_capacity_in_model(&mailbox));
@@ -2479,8 +3127,14 @@ mod mailbox_admission_tests {
             let exhausted = receiver.recv_blocking();
             let trace = [first, second, terminal, exhausted];
             let expected = [
-                Some(Received::User(11)),
-                Some(Received::User(13)),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 11,
+                }),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 13,
+                }),
                 Some(Received::UserLaneClosed),
                 None,
             ];
@@ -2493,8 +3147,12 @@ mod mailbox_admission_tests {
     #[test]
     fn capacity_model_owner_close_wakes_with_a_preclose_sender_alive() {
         model(|| {
-            let (control, owner, mailbox, mut receiver) =
-                mailbox_channel::<(), u32>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: mut receiver,
+            } = mailbox_channel::<(), u32>(Config::new(2));
             mailbox.try_send(17).unwrap();
             mailbox.try_send(19).unwrap();
             let preclose = mailbox.acquire_sender().unwrap();
@@ -2511,8 +3169,14 @@ mod mailbox_admission_tests {
             let exhausted = receiver.recv_blocking();
             let trace = [first, second, terminal, exhausted];
             let expected = [
-                Some(Received::User(17)),
-                Some(Received::User(19)),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 17,
+                }),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 19,
+                }),
                 Some(Received::UserLaneClosed),
                 None,
             ];
@@ -2526,7 +3190,12 @@ mod mailbox_admission_tests {
     #[test]
     fn capacity_model_consumer_teardown_wakes_and_preserves_the_drain() {
         model(|| {
-            let (control, owner, mailbox, receiver) = mailbox_channel::<(), u32>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: receiver,
+            } = mailbox_channel::<(), u32>(Config::new(2));
             mailbox.try_send(29).unwrap();
             mailbox.try_send(31).unwrap();
             let observer = mailbox.clone();
@@ -2537,7 +3206,7 @@ mod mailbox_admission_tests {
             drop(control);
             assert_eq!(capacity, Capacity::Closed);
             assert_eq!(drained.control, []);
-            assert_eq!(drained.user, [29, 31]);
+            assert_eq!(drained.normal, [29, 31]);
         });
     }
 
@@ -2545,22 +3214,27 @@ mod mailbox_admission_tests {
     #[test]
     fn capacity_model_broadcast_before_registration_survives_competing_refill() {
         model(|| {
-            let (control, owner, mailbox, mut receiver) =
-                mailbox_channel::<(), u32>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: mut receiver,
+            } = mailbox_channel::<(), u32>(Config::new(2));
             mailbox.try_send(37).unwrap();
             mailbox.try_send(41).unwrap();
-            let lane = {
+            let lanes = {
                 let admission = mailbox.admission.lock().unwrap();
                 match &*admission {
-                    MailboxAdmission::Open(sender) => sender.lane.clone(),
+                    MailboxAdmission::Open(sender) => sender.lanes.clone(),
                     MailboxAdmission::Closed => panic!("the owner remains open"),
                 }
             };
-            let generation = lane.capacity_notify.broadcast_generation();
+            let ring = lanes.ring(mailbox.priority);
+            let generation = ring.capacity_notify.broadcast_generation();
             let first = receiver.recv_blocking();
             let competitor = mailbox.try_send(43);
-            let capacity = mailbox.observe_capacity(&lane);
-            lane.capacity_notify.wait_for_broadcast(generation);
+            let capacity = mailbox.observe_capacity(&lanes);
+            ring.capacity_notify.wait_for_broadcast(generation);
             owner.close_admission();
             drop(control);
             let second = receiver.recv_blocking();
@@ -2569,9 +3243,18 @@ mod mailbox_admission_tests {
             let exhausted = receiver.recv_blocking();
             let trace = [first, second, third, terminal, exhausted];
             let expected = [
-                Some(Received::User(37)),
-                Some(Received::User(41)),
-                Some(Received::User(43)),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 37,
+                }),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 41,
+                }),
+                Some(Received::User {
+                    priority: UserPriority::Normal,
+                    item: 43,
+                }),
                 Some(Received::UserLaneClosed),
                 None,
             ];
@@ -2584,7 +3267,12 @@ mod mailbox_admission_tests {
     #[test]
     fn promoted_reference_cannot_extend_owner_admission() {
         let observe_closed_admission = || {
-            let (control, owner, mailbox, receiver) = mailbox_channel::<(), u32>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: receiver,
+            } = mailbox_channel::<(), u32>(Config::new(2));
             // Model a reference paused after promoting allocation liveness,
             // before taking the admission lock. Promotion is not authority.
             let promoted = owner.admission.clone();
@@ -2609,8 +3297,12 @@ mod mailbox_admission_tests {
     #[test]
     fn send_retained_model_preclose_permit_empty_and_postclose_rejection() {
         model(|| {
-            let (control, owner, mailbox, mut receiver) =
-                mailbox_channel::<(), Box<u32>>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: mut receiver,
+            } = mailbox_channel::<(), Box<u32>>(Config::new(2));
             let mut empty: Option<Box<u32>> = None;
             assert_eq!(
                 mailbox.send_retained_blocking(&mut empty),
@@ -2655,7 +3347,7 @@ mod mailbox_admission_tests {
             let mut marker_seen = false;
             while let Some(event) = receiver.recv_blocking() {
                 match event {
-                    Received::User(item) => {
+                    Received::User { item, .. } => {
                         assert!(!marker_seen, "user item delivered after UserLaneClosed");
                         delivered.push((*item, std::ptr::from_ref(item.as_ref()) as usize));
                     }
@@ -2694,8 +3386,12 @@ mod mailbox_admission_tests {
     #[test]
     fn send_retained_model_parked_on_full_ring_recovers_original_on_drain() {
         model(|| {
-            let (control, owner, mailbox, receiver) =
-                mailbox_channel::<(), Box<u32>>(Config::new(2));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: receiver,
+            } = mailbox_channel::<(), Box<u32>>(Config::new(2));
             let b1 = Box::new(1);
             let a1 = std::ptr::from_ref(b1.as_ref()) as usize;
             let b2 = Box::new(2);
@@ -2724,7 +3420,7 @@ mod mailbox_admission_tests {
                 (3, a3)
             );
             let drained_pairs: Vec<(u32, usize)> = drained
-                .user
+                .normal
                 .iter()
                 .map(|b| (**b, std::ptr::from_ref(b.as_ref()) as usize))
                 .collect();
@@ -2735,10 +3431,12 @@ mod mailbox_admission_tests {
     #[cfg(all(test, not(loom)))]
     mod drain_cut_seam_tests {
         use super::super::{
-            CBLOCK, CBLOCK_U64, Capacity, Config, ControlClosed, MAX_TICKETS, Ordering,
-            RetainedSend, TAIL_CLOSED, TrySendError, channel, mailbox_channel, test_hooks,
+            CBLOCK, CBLOCK_U64, Capacity, Channel, Config, ControlClosed, HighLane, MAX_RING_LEN,
+            MAX_TICKETS, Mailbox, Ordering, RetainedSend, TAIL_CLOSED, TrySendError, channel,
+            mailbox_channel, ring_len, test_hooks,
         };
         use std::future::Future;
+        use std::num::NonZeroUsize;
         use std::panic::{AssertUnwindSafe, catch_unwind};
         use std::pin::pin;
         use std::ptr;
@@ -2748,8 +3446,12 @@ mod mailbox_admission_tests {
 
         #[test]
         fn user_drain_cut_collects_acknowledged_b_past_reserved_unpublished_a() {
-            let (control, owner, mailbox, receiver) =
-                mailbox_channel::<(), Box<u32>>(Config::new(4));
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: receiver,
+            } = mailbox_channel::<(), Box<u32>>(Config::new(4));
             let seed = Box::new(10);
             let seed_addr = ptr::from_ref(seed.as_ref()) as usize;
             mailbox.try_send(seed).unwrap();
@@ -2790,7 +3492,7 @@ mod mailbox_admission_tests {
             // Drain runs while Producer A is STILL paused at reserved ticket 1.
             let drained = receiver.drain();
             let drained_items: Vec<(u32, usize)> = drained
-                .user
+                .normal
                 .iter()
                 .map(|b| (**b, ptr::from_ref(b.as_ref()) as usize))
                 .collect();
@@ -2814,7 +3516,11 @@ mod mailbox_admission_tests {
             // Case 1: A reserves the last slot of block 0 (`CBLOCK - 1`), B commits
             // the first slot of block 1 (`CBLOCK`), then `drain` cuts across the boundary.
             {
-                let (control, user, receiver) = channel::<Box<usize>, ()>(Config::new(2));
+                let Channel {
+                    control,
+                    user,
+                    consumer: receiver,
+                } = channel::<Box<usize>, ()>(Config::new(2));
                 let mut expected_prefix = Vec::with_capacity(CBLOCK);
                 for i in 0..(CBLOCK - 1) {
                     let b = Box::new(i);
@@ -2863,7 +3569,11 @@ mod mailbox_admission_tests {
             // block 1) and pauses BEFORE linking block 1; B links block 1 and commits
             // `CBLOCK + 1`; `drain` cuts and collects `0..CBLOCK` + B while A recovers its original.
             {
-                let (control, user, receiver) = channel::<Box<usize>, ()>(Config::new(2));
+                let Channel {
+                    control,
+                    user,
+                    consumer: receiver,
+                } = channel::<Box<usize>, ()>(Config::new(2));
                 let mut expected_prefix = Vec::with_capacity(CBLOCK + 1);
                 for i in 0..CBLOCK {
                     let b = Box::new(i);
@@ -2912,7 +3622,11 @@ mod mailbox_admission_tests {
             // linking block 1 (`block_0.next` is still null!), and `drain` runs with NO B.
             // `drain` links block 1 itself to cancel slot `CBLOCK`, and A recovers its original.
             {
-                let (control, user, receiver) = channel::<Box<usize>, ()>(Config::new(2));
+                let Channel {
+                    control,
+                    user,
+                    consumer: receiver,
+                } = channel::<Box<usize>, ()>(Config::new(2));
                 let mut expected_prefix = Vec::with_capacity(CBLOCK);
                 for i in 0..CBLOCK {
                     let b = Box::new(i);
@@ -2955,7 +3669,11 @@ mod mailbox_admission_tests {
 
         #[test]
         fn control_reclaim_across_eight_blocks_preserves_paused_producer_target_and_order() {
-            let (control, user, mut receiver) = channel::<Box<usize>, ()>(Config::new(2));
+            let Channel {
+                control,
+                user,
+                consumer: mut receiver,
+            } = channel::<Box<usize>, ()>(Config::new(2));
             let prefix_len = 8 * CBLOCK;
             for i in 0..prefix_len {
                 control.send(Box::new(i)).unwrap();
@@ -3022,7 +3740,11 @@ mod mailbox_admission_tests {
 
         #[test]
         fn control_reclaim_keeps_block_held_by_paused_producer() {
-            let (control, _user, mut receiver) = channel::<Box<usize>, ()>(Config::new(2));
+            let Channel {
+                control,
+                user: _user,
+                consumer: mut receiver,
+            } = channel::<Box<usize>, ()>(Config::new(2));
             let boundary = 8 * CBLOCK;
             for i in 0..boundary {
                 control.send(Box::new(i)).unwrap();
@@ -3089,19 +3811,73 @@ mod mailbox_admission_tests {
         }
 
         #[test]
+        fn high_ring_drain_cut_collects_acknowledged_b_past_reserved_unpublished_a() {
+            let two = NonZeroUsize::new(2).unwrap();
+            let Channel {
+                control: _control,
+                user,
+                consumer,
+            } = channel::<(), Box<u32>>(Config::new(2).with_high_lane(HighLane::new(two)));
+            let high = user.high().unwrap();
+            let paused = high.clone();
+            let (claimed_tx, claimed_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let producer_a = thread::spawn(move || {
+                test_hooks::install_user_claim_hook(move |pos| {
+                    claimed_tx.send(pos).unwrap();
+                    resume_rx.recv().unwrap();
+                });
+                let item = Box::new(20);
+                let address = ptr::from_ref(item.as_ref()) as usize;
+                let Err(TrySendError::Closed(returned)) = paused.try_send(item) else {
+                    panic!("unpublished A must lose at the teardown cut");
+                };
+                assert_eq!(ptr::from_ref(returned.as_ref()) as usize, address);
+                *returned
+            });
+            assert_eq!(claimed_rx.recv().unwrap(), 0);
+            high.try_send(Box::new(30)).unwrap();
+            user.try_send(Box::new(40)).unwrap();
+
+            let drained = consumer.drain();
+            assert_eq!(drained.high, [Box::new(30)]);
+            assert_eq!(drained.normal, [Box::new(40)]);
+            resume_tx.send(()).unwrap();
+            assert_eq!(producer_a.join().unwrap(), 20);
+        }
+
+        #[test]
+        fn ring_length_rounds_up_and_refuses_capacities_past_the_ticket_window() {
+            assert_eq!([0, 1, 2, 3].map(ring_len), [2, 2, 2, 4]);
+            assert_eq!(
+                [MAX_RING_LEN - 1, MAX_RING_LEN].map(ring_len),
+                [MAX_RING_LEN; 2]
+            );
+            for refused in [MAX_RING_LEN + 1, usize::MAX] {
+                assert!(catch_unwind(|| ring_len(refused)).is_err());
+            }
+        }
+
+        #[test]
         fn user_stale_pos_after_half_u32_wraparound_reloads_instead_of_reporting_full() {
-            let (control, owner, mailbox, receiver) = mailbox_channel::<(), u32>(Config::new(2));
-            let lane = receiver.usr.clone();
+            let Mailbox {
+                control,
+                owner,
+                actor_ref: mailbox,
+                consumer: receiver,
+            } = mailbox_channel::<(), u32>(Config::new(2));
+            let lanes = receiver.usr.clone();
             let jump = 1u64 << 31;
             test_hooks::install_user_tail_load_hook(move |initial_pos| {
                 assert_eq!(initial_pos, 0);
                 // Simulate `2^31` full cycles completing while the producer was
                 // paused after loading `pos = 0`: the ring is completely empty,
                 // yet `ring[0].seq.wrapping_sub(0) as i32 == i32::MIN < 0`.
-                lane.head.store(jump, Ordering::Release);
-                lane.tail.store(jump, Ordering::Release);
-                lane.ring[0].seq.store(jump as u32, Ordering::Release);
-                lane.ring[1]
+                let ring = &lanes.normal;
+                ring.head.store(jump, Ordering::Release);
+                ring.tail.store(jump, Ordering::Release);
+                ring.ring[0].seq.store(jump as u32, Ordering::Release);
+                ring.ring[1]
                     .seq
                     .store((jump as u32).wrapping_add(1), Ordering::Release);
             });
@@ -3114,7 +3890,7 @@ mod mailbox_admission_tests {
                 Poll::Ready(Capacity::Available)
             );
             let drained = receiver.drain();
-            assert_eq!(drained.user, [77]);
+            assert_eq!(drained.normal, [77]);
             owner.close_admission();
             drop(control);
         }
@@ -3128,29 +3904,34 @@ mod mailbox_admission_tests {
             // User lane at `MAX_TICKETS`: refuses ticket exhaustion in release/debug
             // without corrupting `tail`, and preserves the exact sealed cutoff on `drain`.
             {
-                let (control, user, receiver) = channel::<(), u32>(Config::new(2));
-                let mask = receiver.usr.mask();
-                receiver.usr.head.store(MAX_TICKETS, Ordering::Release);
-                receiver.usr.tail.store(MAX_TICKETS, Ordering::Release);
-                for offset in 0..receiver.usr.ring.len() {
+                let Channel {
+                    control,
+                    user,
+                    consumer: receiver,
+                } = channel::<(), u32>(Config::new(2));
+                let ring = &receiver.usr.normal;
+                let mask = ring.mask();
+                ring.head.store(MAX_TICKETS, Ordering::Release);
+                ring.tail.store(MAX_TICKETS, Ordering::Release);
+                for offset in 0..ring.ring.len() {
                     let pos = MAX_TICKETS + offset as u64;
-                    receiver.usr.ring[(pos as usize) & mask]
+                    ring.ring[(pos as usize) & mask]
                         .seq
                         .store(pos as u32, Ordering::Release);
                 }
                 let exhausted = catch_unwind(AssertUnwindSafe(|| user.try_send(1)));
                 assert!(exhausted.is_err());
-                assert_eq!(receiver.usr.tail.load(Ordering::Acquire), MAX_TICKETS);
+                assert_eq!(ring.tail.load(Ordering::Acquire), MAX_TICKETS);
 
                 let drained = receiver.drain();
-                assert!(drained.user.is_empty());
+                assert!(drained.normal.is_empty());
                 assert_eq!(
-                    user.lane.tail.load(Ordering::Acquire),
+                    user.lanes.normal.tail.load(Ordering::Acquire),
                     MAX_TICKETS | TAIL_CLOSED
                 );
                 assert!(matches!(user.try_send(2), Err(TrySendError::Closed(2))));
                 assert_eq!(
-                    user.lane.tail.load(Ordering::Acquire),
+                    user.lanes.normal.tail.load(Ordering::Acquire),
                     MAX_TICKETS | TAIL_CLOSED
                 );
                 drop((control, user));
@@ -3159,7 +3940,11 @@ mod mailbox_admission_tests {
             // Control lane at `MAX_TICKETS`: refuses ticket exhaustion without advancing
             // `tail`, and post-drain sends do not increment the sealed `tail`.
             {
-                let (control, user, mut receiver) = channel::<u32, ()>(Config::new(2));
+                let Channel {
+                    control,
+                    user,
+                    consumer: mut receiver,
+                } = channel::<u32, ()>(Config::new(2));
                 let block_idx = MAX_TICKETS / CBLOCK_U64;
                 unsafe { (*receiver.ctl_block).idx = block_idx };
                 receiver.ctl_head = MAX_TICKETS;

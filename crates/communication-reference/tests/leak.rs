@@ -2,7 +2,7 @@
 //! satisfiable (a bounded/reclaiming design passes). Self-contained; mirrors
 //! `communication`'s `tests/leak.rs`.
 
-use communication_reference::{Config, channel};
+use communication_reference::{Channel, Config, channel};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -37,7 +37,11 @@ fn lanes_do_not_leak() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+        let Channel {
+            control: ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(8));
         for i in 0..M {
             ctl.send(i).unwrap();
             let _ = rx.recv().await;
@@ -51,7 +55,11 @@ fn lanes_do_not_leak() {
         assert!(growth <= BOUND, "control lane leaks: +{growth} (P8)");
         drop((ctl, usr, rx));
 
-        let (_ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+        let Channel {
+            control: _ctl,
+            user: usr,
+            consumer: mut rx,
+        } = channel::<u32, u32>(Config::new(8));
         for i in 0..M {
             usr.try_send(i).unwrap();
             let _ = rx.recv().await;

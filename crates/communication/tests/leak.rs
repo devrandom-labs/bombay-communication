@@ -10,7 +10,7 @@
 //! One `#[test]` on purpose: the global allocator counter is process-wide, so
 //! two leak tests running in parallel would corrupt each other's measurement.
 
-use communication::{Config, channel};
+use communication::{Channel, Config, channel};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -47,7 +47,7 @@ fn lanes_do_not_leak() {
     rt.block_on(async {
         // Control lane: warm up (settle one-time allocations), then churn M more
         // and require the live count not to grow.
-        let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+        let Channel { control: ctl, user: usr, consumer: mut rx } = channel::<u32, u32>(Config::new(8));
         for i in 0..M {
             ctl.send(i).unwrap();
             let _ = rx.recv().await;
@@ -65,7 +65,7 @@ fn lanes_do_not_leak() {
         drop((ctl, usr, rx));
 
         // User lane: same discipline through the ring.
-        let (_ctl, usr, mut rx) = channel::<u32, u32>(Config::new(8));
+        let Channel { control: _ctl, user: usr, consumer: mut rx } = channel::<u32, u32>(Config::new(8));
         for i in 0..M {
             usr.try_send(i).unwrap();
             let _ = rx.recv().await;

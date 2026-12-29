@@ -9,7 +9,7 @@
 //! # The linearization rule (the reference model)
 //!
 //! A send's linearization point is the ring-slot publish: the `Release`
-//! store of the slot ticket inside `UserLane::try_push`.
+//! store of the slot ticket inside `Ring::try_push_option`.
 //!
 //! - **Enqueued** — the publish completed before the send observed
 //!   teardown: the send resolves `Ok(())` and ownership of the payload
@@ -29,8 +29,8 @@
 //! reclamation are additionally interpreted under Miri.
 
 use communication::{
-    Config, ControlClosed, Received, RetainedSend, TrySendError, UserClosed, channel,
-    mailbox_channel,
+    Channel, Config, ControlClosed, Mailbox, Received, RetainedSend, TrySendError, UserClosed,
+    UserPriority, channel, mailbox_channel,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -117,7 +117,11 @@ async fn settle(tasks: &[tokio::task::JoinHandle<Result<(), UserClosed<Probe>>>]
 #[tokio::test]
 async fn blocked_send_on_full_ring_recovers_exact_payload_on_consumer_drop() {
     let drops = Arc::new(Drops::default());
-    let (ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     usr.try_send(Probe::new(1, &drops)).expect("ring empty");
     usr.try_send(Probe::new(2, &drops)).expect("capacity 2");
 
@@ -171,17 +175,25 @@ async fn enqueued_before_teardown_stays_ok_and_teardown_owns_the_payload() {
     let drops = Arc::new(Drops::default());
 
     // Drain path: the queued payload is RETURNED by drain.
-    let (_ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     usr.send(Probe::new(1, &drops))
         .await
         .expect("consumer alive");
     let mut drained = rx.drain();
-    assert_eq!(drained.user.len(), 1, "drain lost the enqueued payload");
-    assert_eq!(drained.user.pop().expect("len checked").id, 1);
+    assert_eq!(drained.normal.len(), 1, "drain lost the enqueued payload");
+    assert_eq!(drained.normal.pop().expect("len checked").id, 1);
     drop((drained, usr));
 
     // Drop path: the queued payload is dropped with the lane, exactly once.
-    let (_ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     usr.send(Probe::new(2, &drops))
         .await
         .expect("consumer alive");
@@ -197,7 +209,11 @@ async fn enqueued_before_teardown_stays_ok_and_teardown_owns_the_payload() {
 #[tokio::test]
 async fn send_starting_after_teardown_returns_its_payload() {
     let drops = Arc::new(Drops::default());
-    let (_ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     drop(rx);
 
     let err = usr
@@ -222,7 +238,11 @@ async fn send_starting_after_teardown_returns_its_payload() {
 async fn every_blocked_producer_recovers_its_own_payload() {
     const PRODUCERS: u64 = 4;
     let drops = Arc::new(Drops::default());
-    let (_ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     usr.try_send(Probe::new(1, &drops)).expect("ring empty");
     usr.try_send(Probe::new(2, &drops)).expect("capacity 2");
 
@@ -291,7 +311,11 @@ async fn every_blocked_producer_recovers_its_own_payload() {
 #[tokio::test]
 async fn blocked_anchor_send_recovers_payload_on_consumer_drop() {
     let drops = Arc::new(Drops::default());
-    let (_ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     let anchor = usr.anchor();
     usr.try_send(Probe::new(1, &drops)).expect("ring empty");
     usr.try_send(Probe::new(2, &drops)).expect("capacity 2");
@@ -336,7 +360,11 @@ async fn blocked_anchor_send_recovers_payload_on_consumer_drop() {
 #[tokio::test]
 async fn cancelled_blocked_send_drops_payload_exactly_once() {
     let drops = Arc::new(Drops::default());
-    let (_ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: _ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     usr.try_send(Probe::new(1, &drops)).expect("ring empty");
     usr.try_send(Probe::new(2, &drops)).expect("capacity 2");
 
@@ -372,18 +400,28 @@ async fn cancelled_blocked_send_drops_payload_exactly_once() {
 /// once, and only then reports `None` with both lanes closed.
 #[tokio::test]
 async fn last_sender_closure_and_user_lane_closed_marker_unchanged() {
-    let (ctl, usr, mut rx) = channel::<u32, u32>(Config::new(4));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: mut rx,
+    } = channel::<u32, u32>(Config::new(4));
     usr.send(1).await.expect("consumer alive");
     usr.send(2).await.expect("consumer alive");
     drop(usr); // last counting sender: the lane closes terminally
 
     assert_eq!(
         timeout(GUARD, rx.recv()).await.expect("recv hung"),
-        Some(Received::User(1))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 1
+        })
     );
     assert_eq!(
         timeout(GUARD, rx.recv()).await.expect("recv hung"),
-        Some(Received::User(2))
+        Some(Received::User {
+            priority: UserPriority::Normal,
+            item: 2
+        })
     );
     assert_eq!(
         timeout(GUARD, rx.recv()).await.expect("recv hung"),
@@ -408,7 +446,11 @@ async fn last_sender_closure_and_user_lane_closed_marker_unchanged() {
 #[tokio::test]
 async fn drain_with_blocked_producer_preserves_ordering_and_releases_payload() {
     let drops = Arc::new(Drops::default());
-    let (ctl, usr, rx) = channel::<u32, Probe>(Config::new(2));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Probe>(Config::new(2));
     usr.try_send(Probe::new(1, &drops)).expect("ring empty");
     usr.try_send(Probe::new(2, &drops)).expect("capacity 2");
     assert!(
@@ -433,7 +475,7 @@ async fn drain_with_blocked_producer_preserves_ordering_and_releases_payload() {
     ctl.send(8).expect("consumer alive");
 
     let drained = rx.drain();
-    let user_ids: Vec<u64> = drained.user.iter().map(|p| p.id).collect();
+    let user_ids: Vec<u64> = drained.normal.iter().map(|p| p.id).collect();
     assert_eq!(user_ids, vec![1, 2], "drained users must be FIFO");
     assert_eq!(drained.control, vec![7, 8], "drained control must be FIFO");
 
@@ -477,7 +519,12 @@ fn parked_sends_and_retained_sends_recover_inputs_without_arbitrary_polls_on_dra
     }
 
     let drops = Arc::new(Drops::default());
-    let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(2));
+    let Mailbox {
+        control: ctl,
+        owner,
+        actor_ref: mailbox,
+        consumer: rx,
+    } = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(2));
 
     let u1 = Box::new(Probe::new(1, &drops));
     let u2 = Box::new(Probe::new(2, &drops));
@@ -531,7 +578,7 @@ fn parked_sends_and_retained_sends_recover_inputs_without_arbitrary_polls_on_dra
         );
         assert_eq!(
             drained
-                .user
+                .normal
                 .iter()
                 .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
                 .collect::<Vec<_>>(),
@@ -599,7 +646,12 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
     // without relying on OS thread scheduling.
     {
         let drops = Arc::new(Drops::default());
-        let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(4));
+        let Mailbox {
+            control: ctl,
+            owner,
+            actor_ref: mailbox,
+            consumer: rx,
+        } = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(4));
         let mut expected_ctl = Vec::with_capacity(96);
         for seq in 0..96u64 {
             let b = Box::new(Probe::new(50_000 + seq, &drops));
@@ -654,7 +706,7 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
         );
         assert_eq!(
             drained
-                .user
+                .normal
                 .iter()
                 .map(|b| (b.id, ptr::from_ref(b.as_ref()) as usize))
                 .collect::<Vec<_>>(),
@@ -668,7 +720,12 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
 
     for round in 0..120usize {
         let drops = Arc::new(Drops::default());
-        let (ctl, owner, mailbox, rx) = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(8));
+        let Mailbox {
+            control: ctl,
+            owner,
+            actor_ref: mailbox,
+            consumer: rx,
+        } = mailbox_channel::<Box<Probe>, Box<Probe>>(Config::new(8));
         let barrier = Arc::new(Barrier::new(5));
 
         // Two control producers sending 96 items each (192 total -> crosses multiple 64-slot blocks).
@@ -792,7 +849,7 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
                 assert!(accepted.iter().all(|a| a < &rejected[0]));
             }
             let drained_for_producer: Vec<u64> = drained
-                .user
+                .normal
                 .iter()
                 .map(|b| b.id)
                 .filter(|id| addrs.contains_key(id))
@@ -804,8 +861,8 @@ async fn concurrent_user_and_control_sends_racing_drain_conserve_every_original_
             all_usr_addrs.extend(addrs);
             all_usr_accepted.extend(accepted);
         }
-        assert_eq!(drained.user.len(), all_usr_accepted.len());
-        for b in &drained.user {
+        assert_eq!(drained.normal.len(), all_usr_accepted.len());
+        for b in &drained.normal {
             assert_eq!(
                 ptr::from_ref(b.as_ref()) as usize,
                 all_usr_addrs[&b.id],

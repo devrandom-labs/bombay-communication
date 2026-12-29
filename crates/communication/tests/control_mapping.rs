@@ -1,4 +1,4 @@
-use communication::{Config, ControlClosed, channel};
+use communication::{Channel, Config, ControlClosed, channel};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +14,11 @@ enum ControlNotice {
 
 #[test]
 fn closed_control_returns_original_report_without_mapping() {
-    let (control, user, consumer) = channel::<ControlNotice, ()>(Config::new(1));
+    let Channel {
+        control,
+        user,
+        consumer,
+    } = channel::<ControlNotice, ()>(Config::new(1));
     drop(consumer);
     let report: Box<[u8]> = Box::from([7, 13, 17]);
     let allocation = report.as_ptr();
@@ -29,7 +33,11 @@ fn closed_control_returns_original_report_without_mapping() {
 
 #[tokio::test]
 async fn mapped_and_direct_control_notices_keep_fifo_and_exact_payloads() {
-    let (control, user, mut consumer) = channel::<ControlNotice, ()>(Config::new(1));
+    let Channel {
+        control,
+        user,
+        mut consumer,
+    } = channel::<ControlNotice, ()>(Config::new(1));
     let report: Box<[u8]> = Box::from([19, 23]);
     let allocation = report.as_ptr();
     let first = control.send(ControlNotice::Stop { nonce: 5 });
@@ -66,7 +74,11 @@ impl Drop for ReleaseNotice {
 
 #[test]
 fn consumer_closure_during_mapping_keeps_current_accepted_tail_custody() {
-    let (control, user, consumer) = channel::<ReleaseNotice, ()>(Config::new(1));
+    let Channel {
+        control,
+        user,
+        consumer,
+    } = channel::<ReleaseNotice, ()>(Config::new(1));
     let releases = Arc::new(AtomicUsize::new(0));
     let notice = ReleaseNotice {
         releases: Arc::clone(&releases),
@@ -83,7 +95,11 @@ fn consumer_closure_during_mapping_keeps_current_accepted_tail_custody() {
 
 #[test]
 fn consumer_drain_during_mapping_excludes_post_cut_item_from_drained_and_drops_at_lane_drop() {
-    let (control, user, consumer) = channel::<(u32, ReleaseNotice), ()>(Config::new(1));
+    let Channel {
+        control,
+        user,
+        consumer,
+    } = channel::<(u32, ReleaseNotice), ()>(Config::new(1));
     let pre_releases = Arc::new(AtomicUsize::new(0));
     let in_flight_releases = Arc::new(AtomicUsize::new(0));
 
@@ -136,7 +152,11 @@ fn consumer_drain_during_mapping_excludes_post_cut_item_from_drained_and_drops_a
 fn panicking_mapping_reserves_no_unpublished_control_slot() {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let (control, user, mut consumer) = channel::<u64, ()>(Config::new(1));
+        let Channel {
+            control,
+            user,
+            mut consumer,
+        } = channel::<u64, ()>(Config::new(1));
         let input: Box<[u8]> = Box::from([31, 37]);
         let mapping = catch_unwind(AssertUnwindSafe(|| {
             control.send_map(input, |input| {

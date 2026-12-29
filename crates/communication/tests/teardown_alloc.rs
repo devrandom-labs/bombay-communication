@@ -7,7 +7,7 @@
 //! is process-wide, so parallel tests would corrupt each other's measurement
 //! (same discipline as `leak.rs`).
 
-use communication::{Config, UserClosed, channel};
+use communication::{Channel, Config, UserClosed, channel};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
@@ -46,7 +46,11 @@ impl Drop for Counted {
 /// consumer teardown releases both with their payloads → drop everything.
 /// Returns the number of payloads the cycle constructed (for drop counting).
 async fn teardown_cycle(drops: &Arc<AtomicUsize>) -> usize {
-    let (ctl, usr, rx) = channel::<u32, Counted>(Config::new(2));
+    let Channel {
+        control: ctl,
+        user: usr,
+        consumer: rx,
+    } = channel::<u32, Counted>(Config::new(2));
     usr.try_send(Counted(drops.clone())).expect("ring empty");
     usr.try_send(Counted(drops.clone())).expect("capacity 2");
     let mut tasks = Vec::new();

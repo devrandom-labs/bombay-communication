@@ -2,17 +2,18 @@
 
 Priority-aware, bounded communication channels for Rust.
 
-`bombay-communication` combines an unbounded control lane with a bounded user
-lane behind one consumer. Control traffic can bypass a user backlog, while an
-optional aging cap guarantees that user traffic cannot starve. Each lane
-preserves FIFO order, blocked user producers receive backpressure, and shutdown
-returns queued values without losing ownership.
+`bombay-communication` combines an unbounded control lane with a bounded normal
+user lane, and optionally a bounded high-priority user lane, behind one
+consumer. Control traffic can bypass a user backlog and high user traffic can
+bypass normal user traffic, while optional aging caps guarantee that no lane
+starves. Each lane preserves FIFO order, blocked user producers receive
+backpressure, and shutdown returns queued values without losing ownership.
 
 ## Install
 
 ```toml
 [dependencies]
-bombay-communication = "0.1"
+bombay-communication = "0.2"
 ```
 
 The package is named `bombay-communication` on crates.io and imported as
@@ -21,18 +22,27 @@ The package is named `bombay-communication` on crates.io and imported as
 ## Example
 
 ```rust
-use communication::{channel, Config, Received};
+use communication::{Channel, Config, HighLane, Received, channel};
+use std::num::NonZeroUsize;
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let (control, user, mut receiver) =
-    channel::<&'static str, String>(Config::new(1024).with_aging_cap(64));
+let control_aging = NonZeroUsize::new(64).expect("64 is not zero");
+let high_capacity = NonZeroUsize::new(256).expect("256 is not zero");
+let high_aging = NonZeroUsize::new(8).expect("8 is not zero");
+let Channel { control, user, mut consumer } = channel::<&'static str, String>(
+    Config::new(1024)
+        .with_control_aging(control_aging)
+        .with_high_lane(HighLane::new(high_capacity).with_aging(high_aging)),
+);
+let urgent = user.high().expect("the high lane is provisioned");
 
 control.send("shutdown")?;
+urgent.send("urgent item".to_owned()).await?;
 user.send("work item".to_owned()).await?;
 
-match receiver.recv().await {
+match consumer.recv().await {
     Some(Received::Control(signal)) => println!("control: {signal}"),
-    Some(Received::User(message)) => println!("message: {message}"),
+    Some(Received::User { priority, item }) => println!("{priority:?}: {item}"),
     Some(Received::UserLaneClosed) => println!("user lane closed"),
     None => println!("channel closed"),
 }
@@ -43,11 +53,20 @@ match receiver.recv().await {
 ## Guarantees
 
 - Control receive latency is independent of user-queue depth.
-- FIFO ordering is preserved within each lane.
-- The configurable aging cap prevents user starvation.
+- FIFO ordering is preserved per sender within each lane. Items one sender puts
+  on different lanes can arrive in either order.
+- With a control aging cap `k`, a waiting user item is served within `k + 1`
+  dequeues. With a high-lane aging cap `h` as well, a waiting normal item is
+  served within `(k + 1)(h + 1)` dequeues. Without a cap, the lane above
+  strictly outranks the lane below.
+- `ControlDebt` widens `k` to `max(k, d)` while the control backlog is deep. It
+  never suspends aging, so the bounds above hold with the wider value.
+- "No high lane" is observed once, as `None` from `high()` on a sender, anchor,
+  or mailbox address. A send cannot be redirected to another lane.
 - Values are delivered exactly once and parked consumers cannot miss wakeups.
-- `Consumer::drain` returns remaining values from both lanes in FIFO order.
-- The steady-state user-lane `try_send` path performs no allocations.
+- `Consumer::drain` returns remaining values from every lane, in FIFO order
+  within each lane.
+- The steady-state `try_send` path performs no allocations on either user lane.
 - `UserAnchor` provides a non-owning capability that does not keep a lane open.
 - `mailbox_channel` provides an affine admission owner for graceful actor
   retirement while stale, non-owning addresses remain usable as closed refs.
