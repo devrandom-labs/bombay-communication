@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/devrandom-labs/bombay-communication/compare/bombay-communication-v0.1.8...bombay-communication-v0.2.0) - 2026-12-29
+
+### Added
+
+- [**breaking**] three-lane priority mailbox admission with parked-sender wake tracking (v0.2.0) ([#20](https://github.com/devrandom-labs/bombay-communication/pull/20))
+
+### Fixed
+
+- *(communication)* isolate catch_unwind and resume_unwind stack frames in IsolatedWakes ([#21](https://github.com/devrandom-labs/bombay-communication/pull/21))
+
 ## [0.1.8](https://github.com/devrandom-labs/bombay-communication/compare/bombay-communication-v0.1.7...bombay-communication-v0.1.8) - 2026-12-26
 
 ### Added
